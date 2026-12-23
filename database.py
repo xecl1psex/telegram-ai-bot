@@ -39,7 +39,7 @@ class User(Base):
     history_len = Column(Integer, default=6)
     temperature = Column(Float, default=0.7)
     max_tokens = Column(Integer, default=4096)
-    hf_model = Column(String, default="sdxl")
+    hf_model = Column(String, default="pollinations")
     format = Column(String, default="square")
     last_report_date = Column(String, nullable=True)
 
