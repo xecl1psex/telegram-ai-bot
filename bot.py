@@ -1454,4 +1454,665 @@ def cb_rstats_cancel(call):
 @bot.callback_query_handler(func=lambda call: call.data in ('rstats:money', 'rstats:xp', 'rstats:ach', 'rstats:tasks', 'rstats:all'))
 def cb_rstats_confirm(call):
     action = call.data.split(':', 1)[1]
-    title, desc = RESET_TITLES.get(action,
+    title, desc = RESET_TITLES.get(action, ("?", "?"))
+    try:
+        bot.edit_message_text(
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            text=f"⚠️ *{title}*\n{desc}\n\nТочно?",
+            parse_mode="Markdown",
+            reply_markup=build_reset_confirm_keyboard(action)
+        )
+    except Exception:
+        pass
+    bot.answer_callback_query(call.id)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('rstats:do:'))
+def cb_rstats_do(call):
+    if not _require_db_callback(call):
+        return
+    action = call.data.split(':', 2)[2]
+    chat_id = call.message.chat.id
+    user, db = get_db_user(chat_id)
+    try:
+        if action == "money":
+            db.query(Transaction).filter(Transaction.user_id == user.id).delete()
+            user.balance = 0.0
+            msg = "✅ Финансы сброшены"
+        elif action == "xp":
+            db.query(XPLog).filter(XPLog.user_id == user.id).delete()
+            user.xp = 0
+            user.level = 0
+            msg = "✅ XP сброшен"
+        elif action == "ach":
+            db.query(Achievement).filter(Achievement.user_id == user.id).delete()
+            msg = "✅ Достижения сброшены"
+        elif action == "tasks":
+            db.query(Task).filter(Task.user_id == user.id).delete()
+            msg = "✅ Задачи удалены"
+        elif action == "all":
+            db.query(Transaction).filter(Transaction.user_id == user.id).delete()
+            db.query(XPLog).filter(XPLog.user_id == user.id).delete()
+            db.query(Achievement).filter(Achievement.user_id == user.id).delete()
+            db.query(Task).filter(Task.user_id == user.id).delete()
+            user.xp = 0
+            user.level = 0
+            user.balance = 0.0
+            msg = "💣 Всё сброшено"
+        else:
+            msg = "❌ Неизвестное действие"
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        msg = f"❌ Ошибка: {e}"
+    finally:
+        db.close()
+    if action in ("tasks", "all"):
+        load_tasks_cache()
+    try:
+        bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text=msg)
+    except Exception:
+        pass
+    bot.answer_callback_query(call.id, "Готово")
+
+# === ЗАДАЧИ ===
+def format_task_line(task, idx=None):
+    emoji = {"one_time": "🎯", "daily": "🔁", "weekly": "📅"}.get(task.task_type, "📌")
+    prefix = f"{idx}. " if idx else ""
+    streak = f" 🔥{task.streak}" if task.streak > 0 else ""
+    time_part = ""
+    if task.task_type == "one_time" and task.time_str:
+        try:
+            dt = datetime.strptime(task.time_str, "%Y-%m-%d %H:%M")
+            time_part = f" — {dt.strftime('%d.%m %H:%M')}"
+        except Exception:
+            time_part = f" — {task.time_str}"
+    elif task.time_str:
+        time_part = f" — {task.time_str}"
+        if task.task_type == "weekly" and task.days:
+            days_ru = ", ".join(WEEKDAYS_RU.get(WEEKDAYS_MAP.get(d.strip().lower(), -1), d) for d in task.days.split(","))
+            time_part = f" — {days_ru} {task.time_str}"
+    line = f"{prefix}{emoji} {task.description}{time_part}{streak}"
+    comment = getattr(task, "comment", None)
+    if comment:
+        line += f"\n    💬 {comment}"
+    return line
+
+def build_tasks_keyboard(tasks):
+    markup = InlineKeyboardMarkup(row_width=2)
+    for task in tasks:
+        markup.add(
+            InlineKeyboardButton(text=f"✅ {task.id}", callback_data=f"task_done:{task.id}"),
+            InlineKeyboardButton(text=f"🗑 {task.id}", callback_data=f"task_del:{task.id}")
+        )
+    return markup
+
+def get_active_tasks(user_db_id, db):
+    return db.query(Task).filter(Task.user_id == user_db_id, Task.is_active == True).order_by(Task.id).all()
+
+@bot.message_handler(commands=['tasks'])
+def tasks_command(message):
+    if not _require_db_message(message):
+        return
+    chat_id = message.chat.id
+    user, db = get_db_user(chat_id)
+    tasks = get_active_tasks(user.id, db)
+    if not tasks:
+        bot.reply_to(message,
+            "📋 Задач нет.\n\n"
+            "Примеры:\n"
+            "• «Завтра в 15:00 позвонить врачу»\n"
+            "• «Каждый день в 8:00 выпить воду»\n"
+            "• «Каждый Пн и Ср в 19:00 читать»",
+            reply_markup=get_main_keyboard())
+        db.close()
+        return
+    lines = ["📋 **Задачи:**\n"]
+    for i, t in enumerate(tasks, 1):
+        lines.append(format_task_line(t, i))
+    lines.append("\n✅ <id> — выполнить, 🗑 <id> — удалить")
+    bot.reply_to(message, "\n".join(lines), parse_mode="Markdown", reply_markup=build_tasks_keyboard(tasks))
+    db.close()
+
+@bot.message_handler(func=lambda m: m.text == "📋 Задачи")
+def tasks_button(message):
+    tasks_command(message)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('task_done:'))
+def callback_task_done(call):
+    if not _require_db_callback(call):
+        return
+    chat_id = call.message.chat.id
+    task_id = int(call.data.split(':', 1)[1])
+    user, db = get_db_user(chat_id)
+    task = db.query(Task).filter(Task.id == task_id, Task.user_id == user.id).first()
+    if not task:
+        bot.answer_callback_query(call.id, "Не найдено")
+        db.close()
+        return
+
+    # Захватываем значения до commit (после commit объекты «протухают»)
+    task_desc = task.description
+    task_streak = task.streak or 0
+    user_model = user.model
+
+    task.last_completed = now_local()
+    if task.task_type in ("daily", "weekly"):
+        task.streak = (task.streak or 0) + 1
+        task.reminder_sent = None
+        streak_msg = f" 🔥{task.streak}"
+        task_streak = task.streak
+    else:
+        task.is_active = False
+        streak_msg = ""
+
+    xp_for_task = 10 if task.task_type == "one_time" else 5
+    level_up = add_xp(user, xp_for_task, "task", db)
+
+    new_achievements = check_task_achievements(user, db)
+    ach_msg, bonus_xp = format_achievements_msg(new_achievements, user) if new_achievements else ("", 0)
+
+    bonus_level_up = None
+    if bonus_xp > 0:
+        bonus_level_up = add_xp(user, bonus_xp, "streak_bonus", db)
+
+    db.commit()
+    bot.answer_callback_query(call.id, "✅")
+
+    remaining = get_active_tasks(user.id, db)
+    if remaining:
+        lines = ["📋 **Задачи:**\n"]
+        for i, t in enumerate(remaining, 1):
+            lines.append(format_task_line(t, i))
+        try:
+            bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="\n".join(lines), parse_mode="Markdown", reply_markup=build_tasks_keyboard(remaining))
+        except Exception:
+            pass
+    else:
+        try:
+            bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="🎉 Все задачи выполнены")
+        except Exception:
+            pass
+
+    completion_comment = generate_completion_comment(task_desc, task_streak, user_model)
+
+    msg = f"✅ {task_desc}{streak_msg}\n+{xp_for_task} XP"
+    if level_up:
+        msg += f"\n{level_up}"
+    if bonus_level_up:
+        msg += f"\n{bonus_level_up}"
+    if ach_msg:
+        msg += ach_msg
+    if completion_comment:
+        msg += f"\n\n💬 {completion_comment}"
+    bot.send_message(chat_id, msg, parse_mode="Markdown")
+
+    db.close()
+    load_tasks_cache()
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('task_del:'))
+def callback_task_del(call):
+    if not _require_db_callback(call):
+        return
+    chat_id = call.message.chat.id
+    task_id = int(call.data.split(':', 1)[1])
+    user, db = get_db_user(chat_id)
+    task = db.query(Task).filter(Task.id == task_id, Task.user_id == user.id).first()
+    if not task:
+        bot.answer_callback_query(call.id, "Не найдено")
+        db.close()
+        return
+    task.is_active = False
+    db.commit()
+    bot.answer_callback_query(call.id, "🗑")
+    remaining = get_active_tasks(user.id, db)
+    if remaining:
+        lines = ["📋 **Задачи:**\n"]
+        for i, t in enumerate(remaining, 1):
+            lines.append(format_task_line(t, i))
+        try:
+            bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="\n".join(lines), parse_mode="Markdown", reply_markup=build_tasks_keyboard(remaining))
+        except Exception:
+            pass
+    else:
+        try:
+            bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="📋 Пусто")
+        except Exception:
+            pass
+    db.close()
+    load_tasks_cache()
+
+# === КОМАНДЫ ===
+@bot.message_handler(commands=['start', 'reset'])
+def send_welcome(message):
+    chat_id = message.chat.id
+    clear_history(chat_id)
+    text = (
+        "👋 Привет! Я твой полезный ассистент.\n\n"
+        "**Что умею:**\n"
+        "• 💬 Отвечаю на вопросы, помогаю с текстом и кодом\n"
+        "• 🖼 Генерирую картинки — `/image кот в космосе`\n"
+        "• 🎤 Распознаю голосовые и описываю фото\n"
+        "• 📋 Веду задачи и напоминаю о них\n"
+        "• 💰 Записываю траты и доходы\n"
+        "• 🏆 Считаю XP, уровень и достижения\n\n"
+        "**Примеры:**\n"
+        "• «Завтра в 15:00 позвонить врачу»\n"
+        "• «Каждый день в 8:00 выпить воду»\n"
+        "• «Потратил 500 на еду»\n"
+        "• «Установи баланс 5000»\n\n"
+        "Полный список команд — `/help`"
+    )
+    bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=get_main_keyboard())
+
+@bot.message_handler(commands=['help'])
+def help_command(message):
+    help_text = (
+        "📚 **Помощь**\n\n"
+        "**💬 Общение**\n"
+        "• Просто пиши текст — отвечу на вопрос\n"
+        "• Отправь фото — опишу\n"
+        "• Отправь голосовое — расшифрую\n\n"
+        "**🖼 Картинки**\n"
+        "• `/image кот в космосе` — сгенерировать\n"
+        "• `/image_models` — выбрать модель\n"
+        "• `/format` — квадрат / широкий / вертикальный\n\n"
+        "**📋 Задачи**\n"
+        "• «Завтра в 15:00 позвонить врачу» — разовая\n"
+        "• «Каждый день в 8:00 выпить воду» — ежедневная\n"
+        "• «Каждый Пн и Ср в 19:00 читать» — еженедельная\n"
+        "• `/tasks` — список задач\n"
+        "Напомню за 5 минут до времени.\n\n"
+        "**💰 Финансы**\n"
+        "• «Потратил 500 на еду» — трата (−500)\n"
+        "• «Зарплата 50000» — доход (+50000)\n"
+        "• «Установи баланс 3327» — заменить баланс\n"
+        "• «Мой баланс 5000» — заменить баланс\n"
+        "• Спрашивай: «сколько потратил на еду за месяц?»\n\n"
+        "**🏆 Прогресс**\n"
+        "• `/profile` — уровень, XP, баланс\n"
+        "• `/achievements` — достижения\n"
+        "• `/week` — статистика за 7 дней\n"
+        "XP даётся за реальные дела, не за болтовню.\n\n"
+        "**⚙️ Настройки**\n"
+        "• `/models` — модель ответов\n"
+        "• `/settings` — контекст, температура\n"
+        "• `/stats` — текущие настройки\n"
+        "• `/reset_stats` — сброс статистики\n"
+        "• `/reset` — сброс истории чата"
+    )
+    bot.reply_to(message, help_text, parse_mode="Markdown", reply_markup=get_main_keyboard())
+
+@bot.message_handler(commands=['stats'])
+def stats_command(message):
+    chat_id = message.chat.id
+    history = get_history(chat_id)
+    total_chars = sum(len(str(msg["content"])) for msg in history)
+    user, db = get_db_user(chat_id)
+    bot.reply_to(message,
+                 f"📊 **Статус**\n"
+                 f"🧠 {model_info(user.model)['name']}\n"
+                 f"⚙️ {THINKING_LEVELS[user.thinking]}\n"
+                 f"📏 {user.history_len}\n"
+                 f"🎲 {user.temperature}\n"
+                 f"📝 {user.max_tokens}\n"
+                 f"🎨 {image_model_info(user.hf_model)['name']}\n"
+                 f"📐 {format_info(user.format)['name']}\n\n"
+                 f"История: {len(history)} сообщ., {total_chars} симв.",
+                 reply_markup=get_main_keyboard(), parse_mode="Markdown")
+    db.close()
+
+@bot.message_handler(func=lambda m: m.text == "👤 Профиль")
+def profile_button(message):
+    profile_command(message)
+
+@bot.message_handler(func=lambda m: m.text == "🧠 Модели")
+def models_button(message):
+    show_models(message)
+
+@bot.message_handler(func=lambda m: m.text == "⚙️ Настройки")
+def settings_button(message):
+    show_settings(message)
+
+@bot.message_handler(func=lambda m: m.text == "🎨 Нарисовать")
+def image_button(message):
+    bot.reply_to(message, "🎨 Напиши: `/image кот в космосе`", parse_mode="Markdown")
+
+@bot.message_handler(func=lambda m: m.text == "🎨 Модель картинок")
+def hf_models_button(message):
+    show_hf_models(message)
+
+@bot.message_handler(func=lambda m: m.text == "📐 Формат")
+def format_button(message):
+    show_formats(message)
+
+@bot.message_handler(func=lambda m: m.text == "🔄 Сбросить историю")
+def reset_button(message):
+    clear_history(message.chat.id)
+    bot.reply_to(message, "✅ История очищена", reply_markup=get_main_keyboard())
+
+@bot.message_handler(func=lambda m: m.text == "ℹ️ Помощь")
+def help_button(message):
+    help_command(message)
+
+@bot.message_handler(func=lambda m: m.text == "📊 Статус")
+def status_button(message):
+    stats_command(message)
+
+# === ГЕНЕРАЦИЯ КАРТИНОК ===
+@bot.message_handler(commands=['image'])
+def generate_image(message):
+    chat_id = message.chat.id
+    prompt = message.text.replace('/image', '', 1).strip()
+    if not prompt:
+        bot.reply_to(message, "🖼 `/image кот в космосе`", parse_mode="Markdown")
+        return
+
+    user, db = get_db_user(chat_id)
+    info = image_model_info(user.hf_model)
+    fmt = format_info(user.format)
+    db.close()
+
+    bot.send_message(chat_id, f"🎨 Генерирую ({info['name']})...")
+    english_prompt = translate_to_english(prompt)
+    print(f"🎨 Промпт: {english_prompt}", flush=True)
+
+    provider = info.get("provider")
+    image_bytes = None
+    hf_limit_reached = False
+
+    if provider == "pollinations":
+        image_bytes = generate_pollinations(
+            english_prompt, fmt['width'], fmt['height'],
+            model=info.get("model", "flux")
+        )
+    elif provider == "hf":
+        result = generate_huggingface(english_prompt, fmt['width'], fmt['height'], info.get("id"))
+        if isinstance(result, dict) and result.get("error") == "limit":
+            hf_limit_reached = True
+        else:
+            image_bytes = result
+
+    if hf_limit_reached:
+        bot.reply_to(
+            message,
+            "⚠️ У Hugging Face закончились лимиты.\n"
+            "Переключись на 🌸 Pollinations через `/image_models` или подожди обновления кредитов.",
+            reply_markup=get_main_keyboard()
+        )
+        return
+
+    if image_bytes is None:
+        if provider == "pollinations":
+            bot.reply_to(message, "❌ Pollinations не ответил. Попробуй через минуту.", reply_markup=get_main_keyboard())
+        else:
+            bot.reply_to(message, "❌ HF не ответил. Попробуй через минуту или смени модель.", reply_markup=get_main_keyboard())
+        return
+
+    try:
+        buff = BytesIO(image_bytes)
+        bot.send_photo(chat_id, buff, reply_to_message_id=message.message_id)
+    except Exception as e:
+        print(f"❌ Отправка: {e}", flush=True)
+        bot.reply_to(message, "❌ Картинка сгенерирована, но не отправилась.", reply_markup=get_main_keyboard())
+
+# === ОБРАБОТКА ТЕКСТА ===
+@bot.message_handler(content_types=['text'])
+def reply_text(message):
+    user_text = message.text
+    if user_text.startswith('/'):
+        return
+
+    chat_id = message.chat.id
+    update_history(chat_id, "user", user_text)
+    bot.send_chat_action(chat_id, 'typing')
+
+    user, db = get_db_user(chat_id)
+    now = now_local()
+
+    system_prompt = build_system_prompt(user, db)
+    clean_history = [m for m in get_history(chat_id) if m["role"] != "system"]
+    messages = [{"role": "system", "content": system_prompt}] + clean_history
+
+    for attempt in range(3):
+        try:
+            raw_reply = call_gemini(messages, user.model, user.temperature, user.max_tokens)
+            print(f"🤖 TXT RAW: {raw_reply[:600]}", flush=True)
+
+            parsed = parse_gemini_json(raw_reply)
+            if parsed is None:
+                send_long_message(chat_id, raw_reply, message.message_id)
+                update_history(chat_id, "assistant", raw_reply)
+                break
+
+            query = parsed.get("query")
+            if query and isinstance(query, dict):
+                print(f"🔍 {query}", flush=True)
+                query_result = execute_query(user, db, query)
+                print(f"📊 {str(query_result)[:300]}", flush=True)
+
+                second_messages = messages + [
+                    {"role": "assistant", "content": raw_reply},
+                    {"role": "user", "content": (
+                        f"Результат запроса: {json.dumps(query_result, ensure_ascii=False, default=str)}\n"
+                        "Сформулируй финальный ответ. JSON: {\"reply\": \"...\", \"xp\": 0, \"money\": 0, \"set_balance\": null, \"category\": \"\", \"task\": null, \"query\": null}"
+                    )}
+                ]
+                raw_reply = call_gemini(second_messages, user.model, user.temperature, user.max_tokens)
+                print(f"🤖 TXT RAW2: {raw_reply[:600]}", flush=True)
+                parsed = parse_gemini_json(raw_reply)
+                if parsed is None:
+                    send_long_message(chat_id, raw_reply, message.message_id)
+                    update_history(chat_id, "assistant", raw_reply)
+                    break
+
+            final_text = handle_parsed_response(parsed, user, db, user_text, chat_id, message.message_id, now)
+            db.commit()
+            send_long_message(chat_id, final_text, message.message_id)
+            update_history(chat_id, "assistant", raw_reply)
+            if not isinstance(db, _NullDB):
+                load_tasks_cache()
+            break
+
+        except Exception as e:
+            print(f"Ошибка TXT ({attempt + 1}): {e}", flush=True)
+            if attempt == 2:
+                bot.reply_to(message, "❌ Ошибка", reply_markup=get_main_keyboard())
+            else:
+                time.sleep(2 * (attempt + 1))
+    db.close()
+
+# === ОБРАБОТКА ФОТО ===
+@bot.message_handler(content_types=['photo'])
+def reply_photo(message):
+    chat_id = message.chat.id
+    bot.send_chat_action(chat_id, 'typing')
+
+    user, db = get_db_user(chat_id)
+    now = now_local()
+
+    for attempt in range(3):
+        try:
+            file_id = message.photo[-1].file_id
+            file_info = bot.get_file(file_id)
+            downloaded_file = bot.download_file(file_info.file_path)
+            image = Image.open(BytesIO(downloaded_file))
+            buff = BytesIO()
+            image.save(buff, format="JPEG")
+            base64_image = base64.b64encode(buff.getvalue()).decode('utf-8')
+
+            system_prompt = build_system_prompt(user, db)
+            caption = message.caption or "Опиши фото. Если это чек или скрин — извлеки сумму и категорию."
+
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": [
+                    {"type": "text", "text": caption},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
+                ]}
+            ]
+
+            raw_reply = call_gemini(messages, user.model, user.temperature, user.max_tokens)
+            print(f"🤖 PHOTO RAW: {raw_reply[:600]}", flush=True)
+
+            parsed = parse_gemini_json(raw_reply)
+            if parsed is None:
+                send_long_message(chat_id, raw_reply, message.message_id)
+                update_history(chat_id, "assistant", raw_reply)
+                break
+
+            user_text = caption[:100]
+            final_text = handle_parsed_response(parsed, user, db, user_text, chat_id, message.message_id, now)
+            db.commit()
+            send_long_message(chat_id, final_text, message.message_id)
+            update_history(chat_id, "assistant", raw_reply)
+            if not isinstance(db, _NullDB):
+                load_tasks_cache()
+            break
+
+        except Exception as e:
+            print(f"Ошибка PHOTO ({attempt + 1}): {e}", flush=True)
+            if attempt == 2:
+                bot.reply_to(message, "❌ Ошибка", reply_markup=get_main_keyboard())
+            else:
+                time.sleep(2 * (attempt + 1))
+    db.close()
+
+# === ОБРАБОТКА ГОЛОСОВЫХ ===
+@bot.message_handler(content_types=['voice'])
+def reply_voice(message):
+    chat_id = message.chat.id
+    bot.send_chat_action(chat_id, 'typing')
+
+    user, db = get_db_user(chat_id)
+    now = now_local()
+
+    try:
+        file_info = bot.get_file(message.voice.file_id)
+        downloaded_file = bot.download_file(file_info.file_path)
+        audio = AudioSegment.from_file(BytesIO(downloaded_file), format="ogg")
+        wav_buffer = BytesIO()
+        audio.export(wav_buffer, format="wav")
+        base64_audio = base64.b64encode(wav_buffer.getvalue()).decode('utf-8')
+
+        system_prompt = build_system_prompt(user, db)
+
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Расшифруй голосовое и выполни то, что просят."},
+                {"type": "input_audio", "input_audio": {"data": base64_audio, "format": "wav"}}
+            ]}
+        ]
+
+        raw_reply = call_gemini(messages, user.model, user.temperature, user.max_tokens)
+        print(f"🤖 VOICE RAW: {raw_reply[:600]}", flush=True)
+
+        parsed = parse_gemini_json(raw_reply)
+        if parsed is None:
+            send_long_message(chat_id, raw_reply, message.message_id)
+            update_history(chat_id, "assistant", raw_reply)
+            db.close()
+            return
+
+        user_text = "голосовое"
+        final_text = handle_parsed_response(parsed, user, db, user_text, chat_id, message.message_id, now)
+        db.commit()
+        send_long_message(chat_id, final_text, message.message_id)
+        update_history(chat_id, "assistant", raw_reply)
+        if not isinstance(db, _NullDB):
+            load_tasks_cache()
+
+    except Exception as e:
+        print(f"Ошибка VOICE: {e}", flush=True)
+        bot.reply_to(message, "❌ Ошибка", reply_markup=get_main_keyboard())
+    finally:
+        db.close()
+
+# === УТРЕННИЙ ОТЧЁТ ===
+def send_morning_reports():
+    if not db_available():
+        return
+    db = SessionLocal()
+    try:
+        now = now_local()
+        today_str = now.strftime("%Y-%m-%d")
+        weekday = now.weekday()
+
+        users = db.query(User).all()
+        for user in users:
+            try:
+                if user.last_report_date == today_str:
+                    continue
+
+                tasks = db.query(Task).filter(Task.user_id == user.id, Task.is_active == True).all()
+                if not tasks:
+                    user.last_report_date = today_str
+                    continue
+
+                today_tasks = []
+                for t in tasks:
+                    if t.task_type == "one_time":
+                        if t.time_str:
+                            try:
+                                dt = datetime.strptime(t.time_str, "%Y-%m-%d %H:%M")
+                                if dt.date() == now.date():
+                                    today_tasks.append(f"🎯 {t.description} — {dt.strftime('%H:%M')}")
+                            except Exception:
+                                pass
+                    elif t.task_type == "daily":
+                        today_tasks.append(f"🔁 {t.description} — {t.time_str or '—'}")
+                    elif t.task_type == "weekly":
+                        if t.days:
+                            task_days = []
+                            for d in t.days.split(","):
+                                d_clean = d.strip().lower()
+                                if d_clean in WEEKDAYS_MAP:
+                                    task_days.append(WEEKDAYS_MAP[d_clean])
+                            if weekday in task_days:
+                                today_tasks.append(f"📅 {t.description} — {t.time_str or '—'}")
+
+                if not today_tasks:
+                    user.last_report_date = today_str
+                    continue
+
+                text = "☀️ **Сегодня:**\n" + "\n".join(today_tasks)
+                text += f"\n\nXP: {user.xp} | 💰 {user.balance:.0f}"
+
+                try:
+                    bot.send_message(user.telegram_id, text, parse_mode="Markdown")
+                    user.last_report_date = today_str
+                except Exception as e:
+                    print(f"Отчёт не ушёл {user.telegram_id}: {e}", flush=True)
+            except Exception as e:
+                print(f"Ошибка отчёта {user.id}: {e}", flush=True)
+
+        db.commit()
+    except Exception as e:
+        print(f"Ошибка утренних отчётов: {e}", flush=True)
+    finally:
+        db.close()
+
+# === Веб-сервер ===
+if os.environ.get("PORT"):
+    from flask import Flask
+    app = Flask(__name__)
+
+    @app.route('/')
+    def health():
+        return "Bot is alive"
+
+    def run_web():
+        app.run(host='0.0.0.0', port=int(os.environ["PORT"]))
+
+    threading.Thread(target=run_web, daemon=True).start()
+
+# === ЗАПУСК ===
+if __name__ == "__main__":
+    load_tasks_cache()
+    scheduler.add_job(check_tasks_from_cache, 'interval', minutes=1)
+    scheduler.add_job(load_tasks_cache, 'cron', hour=0, minute=1)
+    scheduler.add_job(send_morning_reports, 'cron', hour=9, minute=0)
+    scheduler.start()
+    print("✅ Бот запущен!", flush=True)
+    bot.infinity_polling()
