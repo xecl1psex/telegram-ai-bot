@@ -33,7 +33,6 @@ load_dotenv()
 
 TOKEN = os.environ.get("BOT_TOKEN")
 API_KEY = os.environ.get("AI_API_KEY")
-HF_TOKEN = os.environ.get("HF_TOKEN")
 
 if not TOKEN:
     raise ValueError("Не задан BOT_TOKEN")
@@ -58,36 +57,6 @@ IMAGE_MODELS = {
         "desc": "Быстрее, но чуть хуже качество.",
         "provider": "pollinations",
         "model": "turbo",
-    },
-    "hf_flux_schnell": {
-        "name": "✨ HF FLUX.1 Schnell",
-        "desc": "HuggingFace. Быстрая, качественная.",
-        "provider": "hf",
-        "id": "black-forest-labs/FLUX.1-schnell",
-    },
-    "hf_flux_dev": {
-        "name": "🌟 HF FLUX.1 Dev",
-        "desc": "HuggingFace. Максимальное качество.",
-        "provider": "hf",
-        "id": "black-forest-labs/FLUX.1-dev",
-    },
-    "hf_sd35_large": {
-        "name": "🖼 HF SD 3.5 Large",
-        "desc": "HuggingFace. Высокая детализация.",
-        "provider": "hf",
-        "id": "stabilityai/stable-diffusion-3.5-large",
-    },
-    "hf_sdxl": {
-        "name": "🎨 HF SDXL Base 1.0",
-        "desc": "HuggingFace. Золотая середина.",
-        "provider": "hf",
-        "id": "stabilityai/stable-diffusion-xl-base-1.0",
-    },
-    "hf_sd15": {
-        "name": "🖼 HF SD 1.5",
-        "desc": "HuggingFace. Классика, быстрая.",
-        "provider": "hf",
-        "id": "runwayml/stable-diffusion-v1-5",
     },
 }
 
@@ -250,7 +219,7 @@ def _require_db_callback(call) -> bool:
 _tasks_cache = []
 
 # === ОТЛОЖЕННЫЕ НАСТРОЙКИ ПОЛЬЗОВАТЕЛЯ (когда БД недоступна) ===
-_user_overrides = {}  # chat_id -> {field: value}
+_user_overrides = {}
 
 
 def _save_user_fields(chat_id, fields):
@@ -906,36 +875,6 @@ def generate_pollinations(prompt, width, height, model="flux"):
     return None
 
 
-def generate_huggingface(prompt, width, height, model_id):
-    try:
-        url = f"https://router.huggingface.co/hf-inference/models/{model_id}"
-        headers = {
-            "Authorization": f"Bearer {HF_TOKEN}",
-            "Content-Type": "application/json",
-            "x-wait-for-model": "true",
-        }
-        payload = {
-            "inputs": prompt,
-            "parameters": {"width": width, "height": height},
-        }
-        print(f"🎨 HF: {model_id} {width}x{height}", flush=True)
-        r = requests.post(url, headers=headers, json=payload, timeout=180)
-        if r.status_code == 200 and r.content and len(r.content) > 1000:
-            return r.content
-        print(f"⚠️ HF {r.status_code}: {r.text[:200]}", flush=True)
-        try:
-            err_json = r.json()
-            if isinstance(err_json, dict):
-                err_msg = str(err_json.get("error", "")).lower()
-                if any(kw in err_msg for kw in ("limit", "quota", "credit", "payment", "upgrade", "pro")):
-                    return {"error": "limit"}
-        except Exception:
-            pass
-    except Exception as e:
-        print(f"❌ HF: {e}", flush=True)
-    return None
-
-
 def call_gemini(messages, model, temperature, max_tokens):
     payload = {
         "model": model,
@@ -1200,9 +1139,7 @@ def build_image_models_keyboard(chat_id):
 def show_hf_models(message):
     bot.send_message(
         message.chat.id,
-        "🎨 Модель генерации:\n"
-        "🌸 / ⚡ — Pollinations, бесплатно без лимитов.\n"
-        "✨ 🌟 🖼 🎨 — HuggingFace, заработают после обновления лимитов.",
+        "🎨 Модель генерации (Pollinations — бесплатно, без лимитов):",
         reply_markup=build_image_models_keyboard(message.chat.id)
     )
 
@@ -1779,7 +1716,7 @@ def help_command(message):
         "• Отправь голосовое — расшифрую\n\n"
         "**🖼 Картинки**\n"
         "• `/image кот в космосе` — сгенерировать\n"
-        "• `/image_models` — выбрать модель\n"
+        "• `/image_models` — выбрать модель (FLUX / Turbo)\n"
         "• `/format` — квадрат / широкий / вертикальный\n\n"
         "**📋 Задачи**\n"
         "• «Завтра в 15:00 позвонить врачу» — разовая\n"
@@ -1892,36 +1829,13 @@ def generate_image(message):
     english_prompt = translate_to_english(prompt)
     print(f"🎨 Промпт: {english_prompt}", flush=True)
 
-    provider = info.get("provider")
-    image_bytes = None
-    hf_limit_reached = False
-
-    if provider == "pollinations":
-        image_bytes = generate_pollinations(
-            english_prompt, fmt['width'], fmt['height'],
-            model=info.get("model", "flux")
-        )
-    elif provider == "hf":
-        result = generate_huggingface(english_prompt, fmt['width'], fmt['height'], info.get("id"))
-        if isinstance(result, dict) and result.get("error") == "limit":
-            hf_limit_reached = True
-        else:
-            image_bytes = result
-
-    if hf_limit_reached:
-        bot.reply_to(
-            message,
-            "⚠️ У Hugging Face закончились лимиты.\n"
-            "Переключись на 🌸 Pollinations через `/image_models` или подожди обновления кредитов.",
-            reply_markup=get_main_keyboard()
-        )
-        return
+    image_bytes = generate_pollinations(
+        english_prompt, fmt['width'], fmt['height'],
+        model=info.get("model", "flux")
+    )
 
     if image_bytes is None:
-        if provider == "pollinations":
-            bot.reply_to(message, "❌ Pollinations не ответил. Попробуй через минуту.", reply_markup=get_main_keyboard())
-        else:
-            bot.reply_to(message, "❌ HF не ответил. Попробуй через минуту или смени модель.", reply_markup=get_main_keyboard())
+        bot.reply_to(message, "❌ Pollinations не ответил. Попробуй через минуту.", reply_markup=get_main_keyboard())
         return
 
     try:
