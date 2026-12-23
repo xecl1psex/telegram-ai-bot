@@ -96,7 +96,6 @@ def init_db() -> bool:
     _LAST_CHECK = time.time()
     try:
         Base.metadata.create_all(bind=engine)
-        # Миграция: добавить колонку comment, если её ещё нет
         try:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS comment TEXT"))
