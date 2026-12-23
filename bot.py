@@ -46,7 +46,6 @@ HEADERS = {
     "Content-Type": "application/json"
 }
 
-# === МОДЕЛИ ГЕНЕРАЦИИ КАРТИНОК ===
 IMAGE_MODELS = {
     "pollinations": {
         "name": "🌸 Pollinations FLUX",
@@ -108,8 +107,10 @@ TIMEOUT = 600
 TIMEZONE = "Europe/Moscow"
 TZ = ZoneInfo(TIMEZONE)
 
+
 def now_local():
     return datetime.now(TZ).replace(tzinfo=None)
+
 
 WEEKDAYS_RU = {0: "Пн", 1: "Вт", 2: "Ср", 3: "Чт", 4: "Пт", 5: "Сб", 6: "Вс"}
 WEEKDAYS_MAP = {
@@ -181,6 +182,7 @@ FALLBACK_DONE_COMMENTS = [
 
 scheduler = BackgroundScheduler(timezone=TIMEZONE)
 
+
 # === ЗАГЛУШКИ ДЛЯ РАБОТЫ БЕЗ БД ===
 
 class _NullQuery:
@@ -225,8 +227,8 @@ class _FakeUser:
 
 DB_UNAVAILABLE_MSG = (
     "⚠️ База данных временно недоступна.\n\n"
-    "Доступны: общение с ИИ, генерация картинок, помощь.\n"
-    "Статистика, задачи и настройки появятся после восстановления БД."
+    "Доступны: общение с ИИ, генерация картинок, помощь, настройки.\n"
+    "Статистика и задачи появятся после восстановления БД."
 )
 
 
@@ -246,6 +248,34 @@ def _require_db_callback(call) -> bool:
 
 # === КЭШ ЗАДАЧ В ПАМЯТИ ===
 _tasks_cache = []
+
+# === ОТЛОЖЕННЫЕ НАСТРОЙКИ ПОЛЬЗОВАТЕЛЯ (когда БД недоступна) ===
+_user_overrides = {}  # chat_id -> {field: value}
+
+
+def _save_user_fields(chat_id, fields):
+    """Сохраняет набор полей пользователя. В БД если доступна, иначе в память."""
+    if db_available():
+        db = SessionLocal()
+        try:
+            user = db.query(User).filter(User.telegram_id == chat_id).first()
+            if not user:
+                user = User(telegram_id=chat_id)
+                db.add(user)
+                db.commit()
+                db.refresh(user)
+            for k, v in fields.items():
+                setattr(user, k, v)
+            db.commit()
+            _user_overrides.pop(chat_id, None)
+            return True
+        except Exception as e:
+            print(f"Ошибка сохранения настроек: {e}", flush=True)
+            mark_db_unavailable()
+        finally:
+            db.close()
+    _user_overrides.setdefault(chat_id, {}).update(fields)
+    return False
 
 
 def load_tasks_cache():
@@ -349,7 +379,6 @@ def check_tasks_from_cache():
     if not due:
         return
 
-    # 1) Отправляем напоминания (работает даже без БД)
     sent_list = []
     for t_data, marker in due:
         try:
@@ -362,7 +391,6 @@ def check_tasks_from_cache():
     if not sent_list:
         return
 
-    # 2) Пытаемся сохранить marker и сбросить streak в БД
     if not db_available():
         return
     db = SessionLocal()
@@ -396,17 +424,26 @@ def check_tasks_from_cache():
 def image_model_info(model_id):
     return IMAGE_MODELS.get(model_id) or IMAGE_MODELS[DEFAULT_IMAGE_MODEL]
 
+
 def model_info(model_id):
     return MODEL_INFO.get(model_id) or MODEL_INFO[DEFAULT_MODEL]
+
 
 def format_info(fmt_id):
     return IMAGE_FORMATS.get(fmt_id) or IMAGE_FORMATS[DEFAULT_FORMAT]
 
 
 def get_db_user(chat_id):
-    """Возвращает (user, db). При недоступной БД — FakeUser и NullDB."""
+    """Возвращает (user, db). При недоступной БД — FakeUser (с overrides) и NullDB."""
+    overrides = _user_overrides.get(chat_id, {})
+
     if not db_available():
-        return _FakeUser(chat_id), _NullDB()
+        user = _FakeUser(chat_id)
+        for k, v in overrides.items():
+            if hasattr(user, k):
+                setattr(user, k, v)
+        return user, _NullDB()
+
     db = SessionLocal()
     try:
         user = db.query(User).filter(User.telegram_id == chat_id).first()
@@ -415,6 +452,14 @@ def get_db_user(chat_id):
             db.add(user)
             db.commit()
             db.refresh(user)
+
+        if overrides:
+            for k, v in overrides.items():
+                if hasattr(user, k) and k not in ("id", "telegram_id"):
+                    setattr(user, k, v)
+            db.commit()
+            _user_overrides.pop(chat_id, None)
+
         if user.hf_model not in IMAGE_MODELS:
             user.hf_model = DEFAULT_IMAGE_MODEL
             db.commit()
@@ -426,7 +471,11 @@ def get_db_user(chat_id):
             db.close()
         except Exception:
             pass
-        return _FakeUser(chat_id), _NullDB()
+        user = _FakeUser(chat_id)
+        for k, v in overrides.items():
+            if hasattr(user, k):
+                setattr(user, k, v)
+        return user, _NullDB()
 
 
 def add_xp(user, amount, source, db):
@@ -443,6 +492,7 @@ def add_xp(user, amount, source, db):
         level_up_msg = f"🎉 Level {user.level}!"
     return level_up_msg
 
+
 def unlock_achievement(user, code, db):
     existing = db.query(Achievement).filter(
         Achievement.user_id == user.id,
@@ -453,6 +503,7 @@ def unlock_achievement(user, code, db):
     ach = Achievement(user_id=user.id, code=code, unlocked_at=now_local())
     db.add(ach)
     return True
+
 
 def check_task_achievements(user, db):
     new_achievements = []
@@ -486,6 +537,7 @@ def check_task_achievements(user, db):
         new_achievements.append("week_warrior")
     return new_achievements
 
+
 def check_money_achievements(user, money_change, db):
     new_achievements = []
     if money_change > 0 and unlock_achievement(user, "first_income", db):
@@ -496,6 +548,7 @@ def check_money_achievements(user, money_change, db):
         new_achievements.append("positive_balance")
     return new_achievements
 
+
 def format_achievements_msg(codes, user):
     if not codes:
         return "", 0
@@ -504,6 +557,7 @@ def format_achievements_msg(codes, user):
     if bonus_xp > 0:
         lines.append(f"🎁 Бонус: +{bonus_xp} XP")
     return "\n".join(lines), bonus_xp
+
 
 def get_finance_summary(user, db):
     week_ago = now_local() - timedelta(days=7)
@@ -549,6 +603,7 @@ def get_finance_summary(user, db):
     parts.append(f"Уровень: {user.level} (XP {user.xp}/{xp_needed})")
 
     return "\n".join(parts)
+
 
 def execute_query(user, db, query):
     try:
@@ -640,6 +695,7 @@ def execute_query(user, db, query):
         print(f"Ошибка execute_query: {e}", flush=True)
         return {"error": str(e)}
 
+
 def get_main_keyboard():
     markup = ReplyKeyboardMarkup(row_width=2, resize_keyboard=True)
     markup.add(
@@ -653,10 +709,12 @@ def get_main_keyboard():
     )
     return markup
 
+
 def get_history(chat_id):
     if chat_id not in chat_history:
         chat_history[chat_id] = []
     return chat_history[chat_id]
+
 
 def trim_history(chat_id):
     history = get_history(chat_id)
@@ -669,6 +727,7 @@ def trim_history(chat_id):
             non_system = non_system[-limit:]
         chat_history[chat_id] = non_system
 
+
 def update_history(chat_id, role, content):
     history = get_history(chat_id)
     if history and history[-1]["role"] == role and history[-1]["content"] == content:
@@ -678,12 +737,15 @@ def update_history(chat_id, role, content):
     history.append({"role": role, "content": content})
     trim_history(chat_id)
 
+
 def clear_history(chat_id):
     chat_history[chat_id] = []
+
 
 def format_plain_text(text):
     escaped = html.escape(text, quote=False)
     return re.sub(r'`([^`\n]+)`', r'<code>\1</code>', escaped)
+
 
 def markdown_to_html(text):
     parts = re.split(r'```(\w*)\n?(.*?)```', text, flags=re.DOTALL)
@@ -706,6 +768,7 @@ def markdown_to_html(text):
             result.append(html.escape(parts[i], quote=False))
             i += 1
     return ''.join(result)
+
 
 def split_for_telegram(text, max_len=3500):
     if len(text) <= max_len:
@@ -741,6 +804,7 @@ def split_for_telegram(text, max_len=3500):
         chunks.append(current)
     return chunks
 
+
 def send_long_message(chat_id, text, reply_to_message_id=None):
     if not text:
         return
@@ -760,6 +824,7 @@ def send_long_message(chat_id, text, reply_to_message_id=None):
                 bot.send_message(chat_id, chunk)
         if i < len(chunks) - 1:
             time.sleep(0.5)
+
 
 def translate_to_english(text):
     try:
@@ -781,6 +846,7 @@ def translate_to_english(text):
     except Exception as e:
         print(f"⚠️ Ошибка перевода: {e}", flush=True)
     return text
+
 
 def generate_completion_comment(description, streak, model):
     """Короткий комментарий от бота по выполненной задаче. При ошибке — фолбэк."""
@@ -821,7 +887,7 @@ def generate_completion_comment(description, streak, model):
         print(f"⚠️ Ошибка комментария выполнения: {e}", flush=True)
     return random.choice(FALLBACK_DONE_COMMENTS)
 
-# === ГЕНЕРАЦИЯ — POLLINATIONS ===
+
 def generate_pollinations(prompt, width, height, model="flux"):
     try:
         encoded = urllib.parse.quote(prompt)
@@ -839,7 +905,7 @@ def generate_pollinations(prompt, width, height, model="flux"):
         print(f"❌ Pollinations: {e}", flush=True)
     return None
 
-# === ГЕНЕРАЦИЯ — HUGGING FACE ===
+
 def generate_huggingface(prompt, width, height, model_id):
     try:
         url = f"https://router.huggingface.co/hf-inference/models/{model_id}"
@@ -869,6 +935,7 @@ def generate_huggingface(prompt, width, height, model_id):
         print(f"❌ HF: {e}", flush=True)
     return None
 
+
 def call_gemini(messages, model, temperature, max_tokens):
     payload = {
         "model": model,
@@ -881,6 +948,7 @@ def call_gemini(messages, model, temperature, max_tokens):
     if 'choices' not in data or not data['choices']:
         raise ValueError(f"Нет choices: {str(data)[:300]}")
     return data['choices'][0]['message']['content'].strip()
+
 
 def parse_gemini_json(raw_reply):
     cleaned = re.sub(r'^```(?:json)?\s*', '', raw_reply)
@@ -900,6 +968,7 @@ def parse_gemini_json(raw_reply):
     if not isinstance(parsed, dict):
         return None
     return parsed
+
 
 def build_system_prompt(user, db):
     now = now_local()
@@ -958,6 +1027,7 @@ def build_system_prompt(user, db):
         "Поле reply — это обычный ответ пользователю, в нём markdown, ```код```, смайлы и кавычки РАЗРЕШЕНЫ и ожидаются как обычно."
     )
 
+
 def handle_parsed_response(parsed, user, db, user_text, chat_id, message_id, now):
     reply_text_out = (
         parsed.get("reply") or parsed.get("response") or parsed.get("message")
@@ -1015,7 +1085,6 @@ def handle_parsed_response(parsed, user, db, user_text, chat_id, message_id, now
             t_date = task_data.get("date")
             t_desc = task_data.get("description", "Задача")
             t_comment = (task_data.get("comment") or "").strip()
-            # Чистим от markdown-символов, чтобы не сломать parse_mode="Markdown"
             t_comment = t_comment.replace("*", "").replace("`", "").replace("_", "")[:200]
 
             stored_time = t_time
@@ -1072,7 +1141,6 @@ def handle_parsed_response(parsed, user, db, user_text, chat_id, message_id, now
             if lvl:
                 reply_text_out += f"\n{lvl}"
 
-    # Если БД недоступна — предупреждаем, что изменения не сохранятся
     if isinstance(db, _NullDB):
         warnings_list = []
         if xp_gain > 0:
@@ -1088,6 +1156,7 @@ def handle_parsed_response(parsed, user, db, user_text, chat_id, message_id, now
 
     return reply_text_out
 
+
 # === ФОРМАТ ===
 def build_formats_keyboard(chat_id):
     user, db = get_db_user(chat_id)
@@ -1099,25 +1168,21 @@ def build_formats_keyboard(chat_id):
         markup.add(InlineKeyboardButton(text=f"{info['name']}{check}", callback_data=f"set_format:{fmt_id}"))
     return markup
 
+
 @bot.message_handler(commands=['format'])
 def show_formats(message):
-    if not _require_db_message(message):
-        return
     bot.send_message(message.chat.id, "📐 Формат:", reply_markup=build_formats_keyboard(message.chat.id))
+
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('set_format:'))
 def callback_set_format(call):
-    if not _require_db_callback(call):
-        return
     chat_id = call.message.chat.id
     fmt_id = call.data.split(':', 1)[1]
-    user, db = get_db_user(chat_id)
-    user.format = fmt_id
-    db.commit()
-    db.close()
+    _save_user_fields(chat_id, {"format": fmt_id})
     info = format_info(fmt_id)
     bot.answer_callback_query(call.id, info['name'])
     bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text=f"✅ {info['name']}")
+
 
 # === МОДЕЛИ ГЕНЕРАЦИИ ===
 def build_image_models_keyboard(chat_id):
@@ -1130,10 +1195,9 @@ def build_image_models_keyboard(chat_id):
         markup.add(InlineKeyboardButton(text=f"{info['name']}{check}", callback_data=f"set_hf_model:{model_id}"))
     return markup
 
+
 @bot.message_handler(commands=['image_models'])
 def show_hf_models(message):
-    if not _require_db_message(message):
-        return
     bot.send_message(
         message.chat.id,
         "🎨 Модель генерации:\n"
@@ -1142,19 +1206,16 @@ def show_hf_models(message):
         reply_markup=build_image_models_keyboard(message.chat.id)
     )
 
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith('set_hf_model:'))
 def callback_set_hf_model(call):
-    if not _require_db_callback(call):
-        return
     chat_id = call.message.chat.id
     model_id = call.data.split(':', 1)[1]
-    user, db = get_db_user(chat_id)
-    user.hf_model = model_id
-    db.commit()
-    db.close()
+    _save_user_fields(chat_id, {"hf_model": model_id})
     info = image_model_info(model_id)
     bot.answer_callback_query(call.id, info['name'])
     bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text=f"✅ {info['name']}\n{info['desc']}")
+
 
 # === GEMINI MODELS ===
 def build_models_keyboard(chat_id):
@@ -1167,11 +1228,11 @@ def build_models_keyboard(chat_id):
         markup.add(InlineKeyboardButton(text=f"{info['name']}{check}", callback_data=f"model:{model_id}"))
     return markup
 
+
 @bot.message_handler(commands=['models'])
 def show_models(message):
-    if not _require_db_message(message):
-        return
     bot.send_message(message.chat.id, "🧠 Модель:", reply_markup=build_models_keyboard(message.chat.id))
+
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('model:'))
 def callback_model_info(call):
@@ -1187,24 +1248,22 @@ def callback_model_info(call):
     bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text=f"*{info['name']}*\n{info['desc']}", reply_markup=markup, parse_mode="Markdown")
     bot.answer_callback_query(call.id)
 
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith('confirm_model:'))
 def callback_confirm_model(call):
-    if not _require_db_callback(call):
-        return
     chat_id = call.message.chat.id
     model_id = call.data.split(':', 1)[1]
-    user, db = get_db_user(chat_id)
-    user.model = model_id
-    db.commit()
-    db.close()
+    _save_user_fields(chat_id, {"model": model_id})
     bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text=f"✅ {model_info(model_id)['name']}")
     bot.answer_callback_query(call.id)
+
 
 @bot.callback_query_handler(func=lambda call: call.data == 'back_to_models')
 def callback_back(call):
     chat_id = call.message.chat.id
     bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="🧠 Модель:", reply_markup=build_models_keyboard(chat_id))
     bot.answer_callback_query(call.id)
+
 
 # === НАСТРОЙКИ ===
 def build_settings_keyboard(chat_id):
@@ -1217,21 +1276,16 @@ def build_settings_keyboard(chat_id):
     db.close()
     return markup
 
+
 @bot.message_handler(commands=['settings'])
 def show_settings(message):
-    if not _require_db_message(message):
-        return
     bot.send_message(message.chat.id, "⚙️ Настройки:", reply_markup=build_settings_keyboard(message.chat.id))
+
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('settings:'))
 def callback_settings(call):
     chat_id = call.message.chat.id
     action = call.data.split(':', 1)[1]
-
-    if action == "reset" and not _require_db_callback(call):
-        return
-    if action != "back" and not _require_db_callback(call):
-        return
 
     user, db = get_db_user(chat_id)
 
@@ -1261,10 +1315,11 @@ def callback_settings(call):
         markup.add(InlineKeyboardButton("⬅️ Назад", callback_data="settings:back"))
         bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="📝 Макс. токенов:", reply_markup=markup)
     elif action == "reset":
-        user.history_len = DEFAULT_HISTORY_LEN
-        user.temperature = DEFAULT_TEMPERATURE
-        user.max_tokens = DEFAULT_MAX_TOKENS
-        db.commit()
+        _save_user_fields(chat_id, {
+            "history_len": DEFAULT_HISTORY_LEN,
+            "temperature": DEFAULT_TEMPERATURE,
+            "max_tokens": DEFAULT_MAX_TOKENS,
+        })
         bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="✅ Сброшено", reply_markup=build_settings_keyboard(chat_id))
     elif action == "back":
         bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="⚙️ Настройки:", reply_markup=build_settings_keyboard(chat_id))
@@ -1272,45 +1327,34 @@ def callback_settings(call):
     db.close()
     bot.answer_callback_query(call.id)
 
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith('set_history:'))
 def callback_set_history(call):
-    if not _require_db_callback(call):
-        return
     chat_id = call.message.chat.id
     val = int(call.data.split(':', 1)[1])
-    user, db = get_db_user(chat_id)
-    user.history_len = val
-    db.commit()
-    db.close()
+    _save_user_fields(chat_id, {"history_len": val})
     trim_history(chat_id)
     bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="⚙️ Настройки:", reply_markup=build_settings_keyboard(chat_id))
     bot.answer_callback_query(call.id, f"Контекст: {val}")
 
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith('set_temperature:'))
 def callback_set_temp(call):
-    if not _require_db_callback(call):
-        return
     chat_id = call.message.chat.id
     val = float(call.data.split(':', 1)[1])
-    user, db = get_db_user(chat_id)
-    user.temperature = val
-    db.commit()
-    db.close()
+    _save_user_fields(chat_id, {"temperature": val})
     bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="⚙️ Настройки:", reply_markup=build_settings_keyboard(chat_id))
     bot.answer_callback_query(call.id, f"Температура: {val}")
 
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith('set_tokens:'))
 def callback_set_tokens(call):
-    if not _require_db_callback(call):
-        return
     chat_id = call.message.chat.id
     val = int(call.data.split(':', 1)[1])
-    user, db = get_db_user(chat_id)
-    user.max_tokens = val
-    db.commit()
-    db.close()
+    _save_user_fields(chat_id, {"max_tokens": val})
     bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="⚙️ Настройки:", reply_markup=build_settings_keyboard(chat_id))
     bot.answer_callback_query(call.id, f"Токенов: {val}")
+
 
 # === ПРОФИЛЬ ===
 @bot.message_handler(commands=['profile'])
@@ -1331,6 +1375,7 @@ def profile_command(message):
     bot.reply_to(message, text, parse_mode="Markdown")
     db.close()
 
+
 # === ДОСТИЖЕНИЯ ===
 @bot.message_handler(commands=['achievements'])
 def achievements_command(message):
@@ -1346,9 +1391,11 @@ def achievements_command(message):
     bot.reply_to(message, "\n".join(lines), reply_markup=get_main_keyboard())
     db.close()
 
+
 @bot.message_handler(func=lambda m: m.text == "🏆 Достижения")
 def achievements_button(message):
     achievements_command(message)
+
 
 # === НЕДЕЛЯ ===
 @bot.message_handler(commands=['week'])
@@ -1402,9 +1449,11 @@ def week_command(message):
     bot.reply_to(message, "\n".join(lines), parse_mode="Markdown", reply_markup=get_main_keyboard())
     db.close()
 
+
 @bot.message_handler(func=lambda m: m.text == "📊 Неделя")
 def week_button(message):
     week_command(message)
+
 
 # === СБРОС СТАТИСТИКИ ===
 def build_reset_menu_keyboard():
@@ -1417,6 +1466,7 @@ def build_reset_menu_keyboard():
     markup.add(InlineKeyboardButton("❌ Отмена", callback_data="rstats:cancel"))
     return markup
 
+
 def build_reset_confirm_keyboard(action):
     markup = InlineKeyboardMarkup(row_width=2)
     markup.add(
@@ -1425,15 +1475,18 @@ def build_reset_confirm_keyboard(action):
     )
     return markup
 
+
 @bot.message_handler(commands=['reset_stats'])
 def reset_stats_command(message):
     if not _require_db_message(message):
         return
     bot.send_message(message.chat.id, "🗑 Что сбросить?", reply_markup=build_reset_menu_keyboard())
 
+
 @bot.message_handler(func=lambda m: m.text == "🗑 Сброс статистики")
 def reset_stats_button(message):
     reset_stats_command(message)
+
 
 @bot.callback_query_handler(func=lambda call: call.data == 'rstats:menu')
 def cb_rstats_menu(call):
@@ -1443,6 +1496,7 @@ def cb_rstats_menu(call):
         pass
     bot.answer_callback_query(call.id)
 
+
 @bot.callback_query_handler(func=lambda call: call.data == 'rstats:cancel')
 def cb_rstats_cancel(call):
     try:
@@ -1450,6 +1504,7 @@ def cb_rstats_cancel(call):
     except Exception:
         pass
     bot.answer_callback_query(call.id, "Отменено")
+
 
 @bot.callback_query_handler(func=lambda call: call.data in ('rstats:money', 'rstats:xp', 'rstats:ach', 'rstats:tasks', 'rstats:all'))
 def cb_rstats_confirm(call):
@@ -1466,6 +1521,7 @@ def cb_rstats_confirm(call):
     except Exception:
         pass
     bot.answer_callback_query(call.id)
+
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('rstats:do:'))
 def cb_rstats_do(call):
@@ -1515,6 +1571,7 @@ def cb_rstats_do(call):
         pass
     bot.answer_callback_query(call.id, "Готово")
 
+
 # === ЗАДАЧИ ===
 def format_task_line(task, idx=None):
     emoji = {"one_time": "🎯", "daily": "🔁", "weekly": "📅"}.get(task.task_type, "📌")
@@ -1538,6 +1595,7 @@ def format_task_line(task, idx=None):
         line += f"\n    💬 {comment}"
     return line
 
+
 def build_tasks_keyboard(tasks):
     markup = InlineKeyboardMarkup(row_width=2)
     for task in tasks:
@@ -1547,8 +1605,10 @@ def build_tasks_keyboard(tasks):
         )
     return markup
 
+
 def get_active_tasks(user_db_id, db):
     return db.query(Task).filter(Task.user_id == user_db_id, Task.is_active == True).order_by(Task.id).all()
+
 
 @bot.message_handler(commands=['tasks'])
 def tasks_command(message):
@@ -1574,9 +1634,11 @@ def tasks_command(message):
     bot.reply_to(message, "\n".join(lines), parse_mode="Markdown", reply_markup=build_tasks_keyboard(tasks))
     db.close()
 
+
 @bot.message_handler(func=lambda m: m.text == "📋 Задачи")
 def tasks_button(message):
     tasks_command(message)
+
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('task_done:'))
 def callback_task_done(call):
@@ -1591,7 +1653,6 @@ def callback_task_done(call):
         db.close()
         return
 
-    # Захватываем значения до commit (после commit объекты «протухают»)
     task_desc = task.description
     task_streak = task.streak or 0
     user_model = user.model
@@ -1650,6 +1711,7 @@ def callback_task_done(call):
     db.close()
     load_tasks_cache()
 
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith('task_del:'))
 def callback_task_del(call):
     if not _require_db_callback(call):
@@ -1682,6 +1744,7 @@ def callback_task_del(call):
     db.close()
     load_tasks_cache()
 
+
 # === КОМАНДЫ ===
 @bot.message_handler(commands=['start', 'reset'])
 def send_welcome(message):
@@ -1704,6 +1767,7 @@ def send_welcome(message):
         "Полный список команд — `/help`"
     )
     bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=get_main_keyboard())
+
 
 @bot.message_handler(commands=['help'])
 def help_command(message):
@@ -1743,6 +1807,7 @@ def help_command(message):
     )
     bot.reply_to(message, help_text, parse_mode="Markdown", reply_markup=get_main_keyboard())
 
+
 @bot.message_handler(commands=['stats'])
 def stats_command(message):
     chat_id = message.chat.id
@@ -1762,42 +1827,52 @@ def stats_command(message):
                  reply_markup=get_main_keyboard(), parse_mode="Markdown")
     db.close()
 
+
 @bot.message_handler(func=lambda m: m.text == "👤 Профиль")
 def profile_button(message):
     profile_command(message)
+
 
 @bot.message_handler(func=lambda m: m.text == "🧠 Модели")
 def models_button(message):
     show_models(message)
 
+
 @bot.message_handler(func=lambda m: m.text == "⚙️ Настройки")
 def settings_button(message):
     show_settings(message)
+
 
 @bot.message_handler(func=lambda m: m.text == "🎨 Нарисовать")
 def image_button(message):
     bot.reply_to(message, "🎨 Напиши: `/image кот в космосе`", parse_mode="Markdown")
 
+
 @bot.message_handler(func=lambda m: m.text == "🎨 Модель картинок")
 def hf_models_button(message):
     show_hf_models(message)
 
+
 @bot.message_handler(func=lambda m: m.text == "📐 Формат")
 def format_button(message):
     show_formats(message)
+
 
 @bot.message_handler(func=lambda m: m.text == "🔄 Сбросить историю")
 def reset_button(message):
     clear_history(message.chat.id)
     bot.reply_to(message, "✅ История очищена", reply_markup=get_main_keyboard())
 
+
 @bot.message_handler(func=lambda m: m.text == "ℹ️ Помощь")
 def help_button(message):
     help_command(message)
 
+
 @bot.message_handler(func=lambda m: m.text == "📊 Статус")
 def status_button(message):
     stats_command(message)
+
 
 # === ГЕНЕРАЦИЯ КАРТИНОК ===
 @bot.message_handler(commands=['image'])
@@ -1855,6 +1930,7 @@ def generate_image(message):
     except Exception as e:
         print(f"❌ Отправка: {e}", flush=True)
         bot.reply_to(message, "❌ Картинка сгенерирована, но не отправилась.", reply_markup=get_main_keyboard())
+
 
 # === ОБРАБОТКА ТЕКСТА ===
 @bot.message_handler(content_types=['text'])
@@ -1922,6 +1998,7 @@ def reply_text(message):
                 time.sleep(2 * (attempt + 1))
     db.close()
 
+
 # === ОБРАБОТКА ФОТО ===
 @bot.message_handler(content_types=['photo'])
 def reply_photo(message):
@@ -1978,6 +2055,7 @@ def reply_photo(message):
                 time.sleep(2 * (attempt + 1))
     db.close()
 
+
 # === ОБРАБОТКА ГОЛОСОВЫХ ===
 @bot.message_handler(content_types=['voice'])
 def reply_voice(message):
@@ -2028,6 +2106,7 @@ def reply_voice(message):
         bot.reply_to(message, "❌ Ошибка", reply_markup=get_main_keyboard())
     finally:
         db.close()
+
 
 # === УТРЕННИЙ ОТЧЁТ ===
 def send_morning_reports():
@@ -2093,6 +2172,7 @@ def send_morning_reports():
     finally:
         db.close()
 
+
 # === Веб-сервер ===
 if os.environ.get("PORT"):
     from flask import Flask
@@ -2106,6 +2186,7 @@ if os.environ.get("PORT"):
         app.run(host='0.0.0.0', port=int(os.environ["PORT"]))
 
     threading.Thread(target=run_web, daemon=True).start()
+
 
 # === ЗАПУСК ===
 if __name__ == "__main__":
