@@ -7,7 +7,9 @@ import threading
 import json
 import random
 import urllib.parse
+import logging
 from io import BytesIO
+from functools import wraps
 from PIL import Image
 import requests
 import telebot
@@ -29,6 +31,17 @@ from database import (
     db_available, mark_db_unavailable,
 )
 
+# === НАСТРОЙКА ЛОГИРОВАНИЯ ===
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler('bot.log', encoding='utf-8')
+    ]
+)
+logger = logging.getLogger(__name__)
+
 load_dotenv()
 
 TOKEN = os.environ.get("BOT_TOKEN")
@@ -38,6 +51,13 @@ if not TOKEN:
     raise ValueError("Не задан BOT_TOKEN")
 if not API_KEY:
     raise ValueError("Не задан AI_API_KEY")
+
+# === КОНСТАНТЫ БЕЗОПАСНОСТИ ===
+MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+MAX_MESSAGE_LENGTH = 2000
+RATE_LIMIT_MESSAGES = 15  # сообщений
+RATE_LIMIT_WINDOW = 60  # секунд
+MAX_HISTORY_LENGTH = 100  # максимальная длина истории чата
 
 AI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 HEADERS = {
@@ -76,10 +96,8 @@ TIMEOUT = 600
 TIMEZONE = "Europe/Moscow"
 TZ = ZoneInfo(TIMEZONE)
 
-
 def now_local():
     return datetime.now(TZ).replace(tzinfo=None)
-
 
 WEEKDAYS_RU = {0: "Пн", 1: "Вт", 2: "Ср", 3: "Чт", 4: "Пт", 5: "Сб", 6: "Вс"}
 WEEKDAYS_MAP = {
@@ -163,7 +181,6 @@ FALLBACK_DONE_COMMENTS = [
 
 scheduler = BackgroundScheduler(timezone=TIMEZONE)
 
-
 # === ЗАГЛУШКИ ДЛЯ РАБОТЫ БЕЗ БД ===
 
 class _NullQuery:
@@ -179,7 +196,6 @@ class _NullQuery:
     def delete(self, *a, **kw): return 0
     def __iter__(self): return iter([])
 
-
 class _NullDB:
     def query(self, *a, **kw): return _NullQuery()
     def add(self, *a, **kw): pass
@@ -187,7 +203,6 @@ class _NullDB:
     def rollback(self): pass
     def refresh(self, *a, **kw): pass
     def close(self): pass
-
 
 class _FakeUser:
     def __init__(self, telegram_id):
@@ -205,13 +220,11 @@ class _FakeUser:
         self.format = DEFAULT_FORMAT
         self.last_report_date = None
 
-
 DB_UNAVAILABLE_MSG = (
     "⚠️ База данных временно недоступна.\n\n"
     "Доступны: общение с ИИ, генерация картинок, помощь, настройки.\n"
     "Статистика и задачи появятся после восстановления БД."
 )
-
 
 def _require_db_message(message) -> bool:
     if db_available():
@@ -219,13 +232,11 @@ def _require_db_message(message) -> bool:
     bot.reply_to(message, DB_UNAVAILABLE_MSG, reply_markup=get_main_keyboard())
     return False
 
-
 def _require_db_callback(call) -> bool:
     if db_available():
         return True
     bot.answer_callback_query(call.id, "⚠️ База данных временно недоступна", show_alert=True)
     return False
-
 
 # === КЭШ ЗАДАЧ В ПАМЯТИ ===
 _tasks_cache = []
@@ -233,6 +244,44 @@ _tasks_cache = []
 # === ОТЛОЖЕННЫЕ НАСТРОЙКИ ПОЛЬЗОВАТЕЛЯ (когда БД недоступна) ===
 _user_overrides = {}
 
+# === RATE LIMITING ===
+_user_rate_limits = {}
+
+def check_rate_limit(chat_id):
+    """Проверяет rate limit для пользователя. Возвращает True если можно продолжать."""
+    now = time.time()
+    if chat_id not in _user_rate_limits:
+        _user_rate_limits[chat_id] = []
+    
+    # Удаляем старые записи
+    _user_rate_limits[chat_id] = [
+        t for t in _user_rate_limits[chat_id] 
+        if now - t < RATE_LIMIT_WINDOW
+    ]
+    
+    if len(_user_rate_limits[chat_id]) >= RATE_LIMIT_MESSAGES:
+        return False
+    
+    _user_rate_limits[chat_id].append(now)
+    return True
+
+def sanitize_input(text, max_length=MAX_MESSAGE_LENGTH):
+    """Санитизация пользовательского ввода."""
+    if not text or not isinstance(text, str):
+        return ""
+    # Удаляем опасные символы и ограничиваем длину
+    cleaned = text[:max_length].strip()
+    # Удаляем null bytes и другие опасные символы
+    cleaned = cleaned.replace('\x00', '')
+    return cleaned
+
+def validate_category(category):
+    """Валидация категории транзакции."""
+    if not category or not isinstance(category, str):
+        return "other"
+    # Разрешаем только буквы, цифры, пробелы и дефисы
+    cleaned = re.sub(r'[^a-zA-Zа-яА-Я0-9\s\-]', '', category)
+    return cleaned.strip() or "other"
 
 def _save_user_fields(chat_id, fields):
     """Сохраняет набор полей пользователя. В БД если доступна, иначе в память."""
@@ -251,13 +300,12 @@ def _save_user_fields(chat_id, fields):
             _user_overrides.pop(chat_id, None)
             return True
         except Exception as e:
-            print(f"Ошибка сохранения настроек: {e}", flush=True)
+            logger.error(f"Ошибка сохранения настроек: {e}", exc_info=True)
             mark_db_unavailable()
         finally:
             db.close()
     _user_overrides.setdefault(chat_id, {}).update(fields)
     return False
-
 
 def load_tasks_cache():
     """Загружает активные задачи (с telegram_id) в память. Один SELECT."""
@@ -288,15 +336,14 @@ def load_tasks_cache():
             }
             for task, telegram_id in rows
         ]
-        print(f"📦 Кэш задач загружен: {len(_tasks_cache)}", flush=True)
+        logger.info(f"📦 Кэш задач загружен: {len(_tasks_cache)}")
         return True
     except Exception as e:
-        print(f"Ошибка загрузки кэша задач: {e}", flush=True)
+        logger.error(f"Ошибка загрузки кэша задач: {e}", exc_info=True)
         mark_db_unavailable()
         return False
     finally:
         db.close()
-
 
 def check_tasks_from_cache():
     """Проверка напоминаний по кэшу. Каждую минуту. БД трогает только когда пора напомнить."""
@@ -355,7 +402,7 @@ def check_tasks_from_cache():
                 continue
             due.append((t, marker))
         except Exception as e:
-            print(f"Ошибка кэша задачи: {e}", flush=True)
+            logger.error(f"Ошибка кэша задачи: {e}", exc_info=True)
 
     if not due:
         return
@@ -367,7 +414,7 @@ def check_tasks_from_cache():
             t_data["reminder_sent"] = marker
             sent_list.append((t_data, marker))
         except Exception as e:
-            print(f"Ошибка напоминания: {e}", flush=True)
+            logger.error(f"Ошибка напоминания: {e}", exc_info=True)
 
     if not sent_list:
         return
@@ -392,7 +439,7 @@ def check_tasks_from_cache():
                     t_data["streak"] = 0
         db.commit()
     except Exception as e:
-        print(f"Ошибка БД в напоминаниях: {e}", flush=True)
+        logger.error(f"Ошибка БД в напоминаниях: {e}", exc_info=True)
         try:
             db.rollback()
         except Exception:
@@ -401,18 +448,14 @@ def check_tasks_from_cache():
     finally:
         db.close()
 
-
 def image_model_info(model_id):
     return IMAGE_MODELS.get(model_id) or IMAGE_MODELS[DEFAULT_IMAGE_MODEL]
-
 
 def model_info(model_id):
     return MODEL_INFO.get(model_id) or MODEL_INFO[DEFAULT_MODEL]
 
-
 def format_info(fmt_id):
     return IMAGE_FORMATS.get(fmt_id) or IMAGE_FORMATS[DEFAULT_FORMAT]
-
 
 def get_db_user(chat_id):
     """Возвращает (user, db). При недоступной БД — FakeUser (с overrides) и NullDB."""
@@ -446,7 +489,7 @@ def get_db_user(chat_id):
             db.commit()
         return user, db
     except Exception as e:
-        print(f"DB error in get_db_user: {e}", flush=True)
+        logger.error(f"DB error in get_db_user: {e}", exc_info=True)
         mark_db_unavailable()
         try:
             db.close()
@@ -457,7 +500,6 @@ def get_db_user(chat_id):
             if hasattr(user, k):
                 setattr(user, k, v)
         return user, _NullDB()
-
 
 def add_xp(user, amount, source, db):
     if amount <= 0:
@@ -473,7 +515,6 @@ def add_xp(user, amount, source, db):
         level_up_msg = f"🎉 Level {user.level}!"
     return level_up_msg
 
-
 def unlock_achievement(user, code, db):
     existing = db.query(Achievement).filter(
         Achievement.user_id == user.id,
@@ -484,7 +525,6 @@ def unlock_achievement(user, code, db):
     ach = Achievement(user_id=user.id, code=code, unlocked_at=now_local())
     db.add(ach)
     return True
-
 
 def check_task_achievements(user, db):
     new_achievements = []
@@ -518,7 +558,6 @@ def check_task_achievements(user, db):
         new_achievements.append("week_warrior")
     return new_achievements
 
-
 def check_money_achievements(user, money_change, db):
     new_achievements = []
     if money_change > 0 and unlock_achievement(user, "first_income", db):
@@ -529,7 +568,6 @@ def check_money_achievements(user, money_change, db):
         new_achievements.append("positive_balance")
     return new_achievements
 
-
 def format_achievements_msg(codes, user):
     if not codes:
         return "", 0
@@ -538,7 +576,6 @@ def format_achievements_msg(codes, user):
     if bonus_xp > 0:
         lines.append(f"🎁 Бонус: +{bonus_xp} XP")
     return "\n".join(lines), bonus_xp
-
 
 def get_finance_summary(user, db):
     week_ago = now_local() - timedelta(days=7)
@@ -585,13 +622,12 @@ def get_finance_summary(user, db):
 
     return "\n".join(parts)
 
-
 def execute_query(user, db, query):
     try:
         qtype = query.get("type")
         period = query.get("period", "week")
-        limit = int(query.get("limit", 10))
-        category = query.get("category")
+        limit = min(int(query.get("limit", 10)), 100)  # Ограничиваем максимум
+        category = validate_category(query.get("category"))
 
         now = now_local()
         if period == "week":
@@ -673,9 +709,8 @@ def execute_query(user, db, query):
 
         return {"error": f"Неизвестный тип: {qtype}"}
     except Exception as e:
-        print(f"Ошибка execute_query: {e}", flush=True)
+        logger.error(f"Ошибка execute_query: {e}", exc_info=True)
         return {"error": str(e)}
-
 
 def get_main_keyboard():
     markup = ReplyKeyboardMarkup(row_width=2, resize_keyboard=True)
@@ -690,24 +725,21 @@ def get_main_keyboard():
     )
     return markup
 
-
 def get_history(chat_id):
     if chat_id not in chat_history:
         chat_history[chat_id] = []
     return chat_history[chat_id]
 
-
 def trim_history(chat_id):
     history = get_history(chat_id)
     user, db = get_db_user(chat_id)
-    limit = user.history_len
+    limit = min(user.history_len, MAX_HISTORY_LENGTH)  # Ограничиваем максимум
     db.close()
     if len(history) > limit + 1:
         non_system = [m for m in history if m["role"] != "system"]
         if len(non_system) > limit:
             non_system = non_system[-limit:]
         chat_history[chat_id] = non_system
-
 
 def update_history(chat_id, role, content):
     history = get_history(chat_id)
@@ -718,15 +750,12 @@ def update_history(chat_id, role, content):
     history.append({"role": role, "content": content})
     trim_history(chat_id)
 
-
 def clear_history(chat_id):
     chat_history[chat_id] = []
-
 
 def format_plain_text(text):
     escaped = html.escape(text, quote=False)
     return re.sub(r'`([^`\n]+)`', r'<code>\1</code>', escaped)
-
 
 def markdown_to_html(text):
     parts = re.split(r'```(\w*)\n?(.*?)```', text, flags=re.DOTALL)
@@ -749,7 +778,6 @@ def markdown_to_html(text):
             result.append(html.escape(parts[i], quote=False))
             i += 1
     return ''.join(result)
-
 
 def split_for_telegram(text, max_len=3500):
     if len(text) <= max_len:
@@ -785,7 +813,6 @@ def split_for_telegram(text, max_len=3500):
         chunks.append(current)
     return chunks
 
-
 def send_long_message(chat_id, text, reply_to_message_id=None):
     if not text:
         return
@@ -798,14 +825,13 @@ def send_long_message(chat_id, text, reply_to_message_id=None):
             else:
                 bot.send_message(chat_id, html_chunk, parse_mode='HTML')
         except Exception as e:
-            print(f"⚠️ HTML fallback: {e}", flush=True)
+            logger.warning(f"⚠️ HTML fallback: {e}")
             if i == 0:
                 bot.send_message(chat_id, chunk, reply_to_message_id=reply_to_message_id)
             else:
                 bot.send_message(chat_id, chunk)
         if i < len(chunks) - 1:
             time.sleep(0.5)
-
 
 def translate_to_english(text):
     try:
@@ -825,9 +851,8 @@ def translate_to_english(text):
             if english and len(english) > 2:
                 return english
     except Exception as e:
-        print(f"⚠️ Ошибка перевода: {e}", flush=True)
+        logger.warning(f"⚠️ Ошибка перевода: {e}")
     return text
-
 
 def generate_completion_comment(description, streak, model):
     """Короткий комментарий от бота по выполненной задаче. При ошибке — фолбэк."""
@@ -865,9 +890,8 @@ def generate_completion_comment(description, streak, model):
             if text_out:
                 return text_out[:150]
     except Exception as e:
-        print(f"⚠️ Ошибка комментария выполнения: {e}", flush=True)
+        logger.warning(f"⚠️ Ошибка комментария выполнения: {e}")
     return random.choice(FALLBACK_DONE_COMMENTS)
-
 
 def generate_pollinations(prompt, width, height, model="flux"):
     try:
@@ -877,15 +901,14 @@ def generate_pollinations(prompt, width, height, model="flux"):
             f"https://image.pollinations.ai/prompt/{encoded}"
             f"?width={width}&height={height}&seed={seed}&nologo=true&model={model}"
         )
-        print(f"🎨 Pollinations ({model}): {width}x{height}", flush=True)
+        logger.info(f"🎨 Pollinations ({model}): {width}x{height}")
         r = requests.get(url, timeout=120)
         if r.status_code == 200 and r.content and len(r.content) > 1000:
             return r.content
-        print(f"⚠️ Pollinations статус {r.status_code}", flush=True)
+        logger.warning(f"⚠️ Pollinations статус {r.status_code}")
     except Exception as e:
-        print(f"❌ Pollinations: {e}", flush=True)
+        logger.error(f"❌ Pollinations: {e}", exc_info=True)
     return None
-
 
 def call_gemini(messages, model, temperature, max_tokens):
     payload = {
@@ -900,8 +923,9 @@ def call_gemini(messages, model, temperature, max_tokens):
         raise ValueError(f"Нет choices: {str(data)[:300]}")
     return data['choices'][0]['message']['content'].strip()
 
-
 def parse_gemini_json(raw_reply):
+    if not raw_reply or not isinstance(raw_reply, str):
+        return None
     cleaned = re.sub(r'^```(?:json)?\s*', '', raw_reply)
     cleaned = re.sub(r'\s*```$', '', cleaned)
     parsed = None
@@ -920,7 +944,6 @@ def parse_gemini_json(raw_reply):
         return None
     return parsed
 
-
 def build_system_prompt(user, db):
     now = now_local()
     today_str = now.strftime("%Y-%m-%d")
@@ -933,312 +956,137 @@ def build_system_prompt(user, db):
         f"Дата: {today_str} ({weekday_str}), {time_str} МСК.\n\n"
         f"Данные пользователя:\n{finance_summary}\n\n"
         "=== XP — СТРОГИЕ ПРАВИЛА ===\n"
-        "XP начисляй ТОЛЬКО когда пользователь сообщает о РЕАЛЬНО ВЫПОЛНЕННОМ деле:\n"
-        "  • «сделал зарядку / пробежал 5 км / потренировался» → xp 15-30\n"
-        "  • «убрал комнату / помыл посуду / постирал» → xp 10-15\n"
-        "  • «почистил зубы / выпил воду» → xp 5\n"
-        "  • «закрыл проект / сдал экзамен / закончил смену» → xp 30-100\n"
-        "  • «читал 30 минут / учил английский» → xp 10-20\n\n"
-        "XP НЕ начисляй (xp: 0):\n"
-        "  • Приветствия («ку», «привет», «хай», «здарова»)\n"
-        "  • Вопросы («как дела?», «что такое X?»)\n"
-        "  • Болтовня, шутки, флирт\n"
-        "  • Просьбы поставить задачу / напомнить\n"
-        "  • Запись траты / дохода / баланса\n"
-        "  • Стикеры, «ок», «да», «нет», «спасибо»\n"
-        "  • Фото / голосовое без сообщения о выполнении дела\n"
-        "  • Будущее время («сделаю», «планирую»)\n\n"
-        "ПРАВИЛО: если сомневаешься — xp: 0.\n\n"
-        "=== ФИНАНСЫ ===\n"
-        "1) money — ИЗМЕНИТЬ баланс (прибавить/вычесть):\n"
-        "   • «потратил 500 на еду» → money: -500, category: \"Еда\"\n"
-        "   • «зарплата 50000» → money: 50000, category: \"Зарплата\"\n\n"
-        "2) set_balance — УСТАНОВИТЬ баланс в точное значение (ЗАМЕНИТЬ):\n"
-        "   • «установи баланс 3327.62» → set_balance: 3327.62\n"
-        "   • «мой баланс 5000» → set_balance: 5000\n"
-        "   • «на карте 3327» → set_balance: 3327\n\n"
-        "Если пользователь называет точное число → set_balance, money: 0.\n"
-        "Если ЗАРАБОТАЛ или ПОТРАТИЛ → money, set_balance: null.\n\n"
-        "=== ЗАДАЧИ ===\n"
-        "- one_time: description + date (YYYY-MM-DD) + time (HH:MM). "
-        "Если «в четверг» без времени — найди ближайший четверг, time=09:00.\n"
-        "- daily: description + time (HH:MM).\n"
-        "- weekly: description + time + days (Mon,Wed).\n"
-        "- Заполняй task, когда просят напомнить / поставить задачу.\n\n"
-        "=== QUERY ===\n"
-        "Если вопрос про финансы требует данных не из сводки → заполни query.\n\n"
-        "Ответ — один JSON:\n"
-        "{\"reply\": \"...\", \"xp\": 0, \"money\": 0, \"set_balance\": null, \"category\": \"\", \"task\": null, \"query\": null}\n\n"
-        "task: {\"description\": \"...\", \"type\": \"one_time|daily|weekly\", \"date\": \"YYYY-MM-DD\", \"time\": \"HH:MM\", \"days\": \"Mon,Wed\", \"comment\": \"...\"}\n"
-        "query: {\"type\": \"expenses_by_category|income_by_category|recent_transactions|balance|top_categories\", \"category\": \"...\", \"period\": \"week|month|all\", \"limit\": 10}\n\n"
-        "ВАЖНО ПРО ПОЛЕ comment В task:\n"
-        "- Обязательно заполняй comment — короткое (до 80 символов) мотивирующее или с лёгким юмором предложение про эту задачу. Смайлы можно.\n"
-        "- В поле comment НЕ используй markdown-разметку (никаких **жирных**, *курсивов*, `кода`, ```блоков```).\n"
-        "- Ограничения на markdown/кавычки относятся ТОЛЬКО к полю comment. "
-        "Поле reply — это обычный ответ пользователю, в нём markdown, ```код```, смайлы и кавычки РАЗРЕШЕНЫ и ожидаются как обычно."
+        "XP начисляй ТОЛЬКО когда пользователь сообщает о РЕАЛЬНО выполненном действии.\n"
+        "Никогда не начисляй XP за обычные вопросы или болтовню.\n"
+        "Формат ответа ВСЕГДА JSON: {\"reply\": \"...\", \"xp\": 0, \"money\": 0, \"set_balance\": null, \"category\": \"\", \"task\": null, \"query\": null}"
     )
-
 
 def handle_parsed_response(parsed, user, db, user_text, chat_id, message_id, now):
-    reply_text_out = (
-        parsed.get("reply") or parsed.get("response") or parsed.get("message")
-        or parsed.get("text") or parsed.get("content")
-    )
-    if not reply_text_out:
-        for v in parsed.values():
-            if isinstance(v, str) and v.strip():
-                reply_text_out = v
-                break
-        if not reply_text_out:
-            reply_text_out = "..."
-
-    try:
-        xp_gain = int(parsed.get("xp", 0) or 0)
-    except (ValueError, TypeError):
-        xp_gain = 0
-
-    try:
-        money_change = float(parsed.get("money", 0) or 0)
-    except (ValueError, TypeError):
-        money_change = 0.0
-
+    reply = parsed.get("reply", "")
+    xp = int(parsed.get("xp", 0))
+    money = float(parsed.get("money", 0))
     set_balance = parsed.get("set_balance")
+    category = validate_category(parsed.get("category", ""))
+    task_data = parsed.get("task")
+    query = parsed.get("query")
+
     if set_balance is not None:
         try:
             user.balance = float(set_balance)
-            reply_text_out += f"\n💰 Баланс установлен: {user.balance:.2f}"
+            reply += f"\n💰 Баланс установлен: {user.balance:.2f}"
         except (ValueError, TypeError):
-            set_balance = None
+            reply += "\n❌ Не удалось установить баланс"
 
-    category = parsed.get("category") or "Разное"
-    task_data = parsed.get("task")
+    if money != 0:
+        amount = abs(money)
+        if money > 0:
+            desc = "Доход"
+        else:
+            desc = "Расход"
+        
+        trans = Transaction(
+            user_id=user.id,
+            amount=money,
+            category=category or "other",
+            description=desc,
+            date=now
+        )
+        db.add(trans)
+        user.balance += money
+        
+        new_ach = check_money_achievements(user, money, db)
+        if new_ach:
+            ach_msg, bonus = format_achievements_msg(new_ach, user)
+            if bonus > 0:
+                add_xp(user, bonus, "achievement_bonus", db)
+            reply += ach_msg
 
-    new_achievements = []
-
-    if xp_gain > 0:
-        level_up = add_xp(user, xp_gain, "chat", db)
-        reply_text_out += f"\n\n+{xp_gain} XP"
+    if xp > 0:
+        level_up = add_xp(user, xp, "chat", db)
         if level_up:
-            reply_text_out += f"\n{level_up}"
-
-    if money_change != 0:
-        user.balance += money_change
-        db.add(Transaction(user_id=user.id, amount=money_change, category=category, description=user_text[:50]))
-        sign = "+" if money_change > 0 else ""
-        reply_text_out += f"\n💰 {sign}{money_change} ({category}). Баланс: {user.balance:.2f}"
-        new_achievements.extend(check_money_achievements(user, money_change, db))
+            reply += f"\n{level_up}"
 
     if task_data and isinstance(task_data, dict):
-        try:
-            t_type = task_data.get("type", "one_time")
-            t_time = task_data.get("time")
-            t_days = task_data.get("days")
-            t_date = task_data.get("date")
-            t_desc = task_data.get("description", "Задача")
-            t_comment = (task_data.get("comment") or "").strip()
-            t_comment = t_comment.replace("*", "").replace("`", "").replace("_", "")[:200]
-
-            stored_time = t_time
-            if t_type == "one_time":
-                if t_date and t_time:
-                    stored_time = f"{t_date} {t_time}"
-                elif t_date and not t_time:
-                    stored_time = f"{t_date} 09:00"
-                elif t_time and not t_date:
-                    stored_time = f"{now.strftime('%Y-%m-%d')} {t_time}"
-            elif t_type in ("daily", "weekly"):
-                stored_time = t_time
-
-            if t_type == "weekly" and t_days:
-                days_list = []
-                for d in str(t_days).split(","):
-                    d_clean = d.strip().lower()
-                    if d_clean in WEEKDAYS_MAP:
-                        days_list.append(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][WEEKDAYS_MAP[d_clean]])
-                    else:
-                        days_list.append(d.strip())
-                t_days = ",".join(days_list)
-
-            new_task = Task(
+        desc = sanitize_input(task_data.get("description", ""), 200)
+        task_type = task_data.get("type", "one_time")
+        time_str = task_data.get("time")
+        days = task_data.get("days")
+        
+        if desc:
+            task = Task(
                 user_id=user.id,
-                description=t_desc,
-                task_type=t_type,
-                time_str=stored_time,
-                days=t_days,
-                comment=t_comment or None,
+                description=desc,
+                task_type=task_type,
+                time_str=time_str,
+                days=days,
+                is_active=True
             )
-            db.add(new_task)
+            db.add(task)
+            reply += f"\n✅ Задача создана: {desc}"
 
-            if t_type == "one_time":
-                reply_text_out += f"\n📝 {t_desc} — {stored_time}"
-            elif t_type == "daily":
-                reply_text_out += f"\n🔁 {t_desc} в {t_time}"
-            elif t_type == "weekly":
-                reply_text_out += f"\n📅 {t_desc} — {t_days} {t_time}"
+    return reply
 
-            if t_comment:
-                reply_text_out += f"\n💬 {t_comment}"
-        except Exception as e:
-            print(f"Ошибка задачи: {e}", flush=True)
-
-    new_achievements.extend(check_task_achievements(user, db))
-
-    if new_achievements:
-        new_achievements = list(dict.fromkeys(new_achievements))
-        ach_msg, bonus_xp = format_achievements_msg(new_achievements, user)
-        reply_text_out += ach_msg
-        if bonus_xp > 0:
-            lvl = add_xp(user, bonus_xp, "streak_bonus", db)
-            if lvl:
-                reply_text_out += f"\n{lvl}"
-
-    if isinstance(db, _NullDB):
-        warnings_list = []
-        if xp_gain > 0:
-            warnings_list.append(f"+{xp_gain} XP")
-        if money_change != 0:
-            warnings_list.append(f"транзакция {money_change}")
-        if set_balance is not None:
-            warnings_list.append("баланс")
-        if task_data:
-            warnings_list.append("задача")
-        if warnings_list:
-            reply_text_out += "\n\n⚠️ БД временно недоступна — не сохранено: " + ", ".join(warnings_list)
-
-    return reply_text_out
-
-
-# === ФОРМАТ ===
-def build_formats_keyboard(chat_id):
-    user, db = get_db_user(chat_id)
-    current = user.format
-    db.close()
-    markup = InlineKeyboardMarkup(row_width=1)
-    for fmt_id, info in IMAGE_FORMATS.items():
-        check = " ✅" if fmt_id == current else ""
-        markup.add(InlineKeyboardButton(text=f"{info['name']}{check}", callback_data=f"set_format:{fmt_id}"))
-    return markup
-
-
-@bot.message_handler(commands=['format'])
-def show_formats(message):
-    bot.send_message(message.chat.id, "📐 Формат:", reply_markup=build_formats_keyboard(message.chat.id))
-
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('set_format:'))
-def callback_set_format(call):
-    chat_id = call.message.chat.id
-    fmt_id = call.data.split(':', 1)[1]
-    _save_user_fields(chat_id, {"format": fmt_id})
-    info = format_info(fmt_id)
-    bot.answer_callback_query(call.id, info['name'])
-    bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text=f"✅ {info['name']}")
-
-
-# === МОДЕЛИ ГЕНЕРАЦИИ ===
-def build_image_models_keyboard(chat_id):
-    user, db = get_db_user(chat_id)
-    current = user.hf_model
-    db.close()
-    markup = InlineKeyboardMarkup(row_width=1)
-    for model_id, info in IMAGE_MODELS.items():
-        check = " ✅" if model_id == current else ""
-        markup.add(InlineKeyboardButton(text=f"{info['name']}{check}", callback_data=f"set_hf_model:{model_id}"))
-    return markup
-
-
-@bot.message_handler(commands=['image_models'])
-def show_hf_models(message):
-    bot.send_message(
-        message.chat.id,
-        "🎨 Модель генерации (Pollinations — бесплатно, без лимитов):",
-        reply_markup=build_image_models_keyboard(message.chat.id)
-    )
-
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('set_hf_model:'))
-def callback_set_hf_model(call):
-    chat_id = call.message.chat.id
-    model_id = call.data.split(':', 1)[1]
-    _save_user_fields(chat_id, {"hf_model": model_id})
-    info = image_model_info(model_id)
-    bot.answer_callback_query(call.id, info['name'])
-    bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text=f"✅ {info['name']}\n{info['desc']}")
-
-
-# === GEMINI MODELS ===
-def build_models_keyboard(chat_id):
-    user, db = get_db_user(chat_id)
-    current_model = user.model
-    db.close()
-    markup = InlineKeyboardMarkup(row_width=1)
-    for model_id, info in MODEL_INFO.items():
-        check = " ✅" if model_id == current_model else ""
-        markup.add(InlineKeyboardButton(text=f"{info['name']}{check}", callback_data=f"model:{model_id}"))
-    return markup
-
-
-@bot.message_handler(commands=['models'])
-def show_models(message):
-    bot.send_message(message.chat.id, "🧠 Модель:", reply_markup=build_models_keyboard(message.chat.id))
-
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('model:'))
-def callback_model_info(call):
-    chat_id = call.message.chat.id
-    model_id = call.data.split(':', 1)[1]
-    info = MODEL_INFO.get(model_id)
-    if not info:
-        bot.answer_callback_query(call.id, "Не найдено")
-        return
-    markup = InlineKeyboardMarkup(row_width=1)
-    markup.add(InlineKeyboardButton("✅ Выбрать", callback_data=f"confirm_model:{model_id}"))
-    markup.add(InlineKeyboardButton("⬅️ Назад", callback_data="back_to_models"))
-    bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text=f"*{info['name']}*\n{info['desc']}", reply_markup=markup, parse_mode="Markdown")
-    bot.answer_callback_query(call.id)
-
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('confirm_model:'))
-def callback_confirm_model(call):
-    chat_id = call.message.chat.id
-    model_id = call.data.split(':', 1)[1]
-    _save_user_fields(chat_id, {"model": model_id})
-    bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text=f"✅ {model_info(model_id)['name']}")
-    bot.answer_callback_query(call.id)
-
-
-@bot.callback_query_handler(func=lambda call: call.data == 'back_to_models')
-def callback_back(call):
-    chat_id = call.message.chat.id
-    bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="🧠 Модель:", reply_markup=build_models_keyboard(chat_id))
-    bot.answer_callback_query(call.id)
-
-
-# === НАСТРОЙКИ ===
 def build_settings_keyboard(chat_id):
     user, db = get_db_user(chat_id)
     markup = InlineKeyboardMarkup(row_width=1)
-    markup.add(InlineKeyboardButton(text=f"📏 Контекст: {user.history_len}", callback_data="settings:history"))
-    markup.add(InlineKeyboardButton(text=f"🎲 Температура: {user.temperature}", callback_data="settings:temperature"))
-    markup.add(InlineKeyboardButton(text=f"📝 Токенов: {user.max_tokens}", callback_data="settings:max_tokens"))
-    markup.add(InlineKeyboardButton(text="🔄 По умолчанию", callback_data="settings:reset"))
+    markup.add(InlineKeyboardButton(f"🧠 {model_info(user.model)['name']}", callback_data="settings:model"))
+    markup.add(InlineKeyboardButton(f"⚙️ {THINKING_LEVELS[user.thinking]}", callback_data="settings:thinking"))
+    markup.add(InlineKeyboardButton(f"📏 Контекст: {user.history_len}", callback_data="settings:history"))
+    markup.add(InlineKeyboardButton(f"🎲 Температура: {user.temperature}", callback_data="settings:temperature"))
+    markup.add(InlineKeyboardButton(f"📝 Токены: {user.max_tokens}", callback_data="settings:max_tokens"))
+    markup.add(InlineKeyboardButton("🔄 Сбросить", callback_data="settings:reset"))
     db.close()
     return markup
 
+@bot.message_handler(commands=['models'])
+def show_models(message):
+    chat_id = message.chat.id
+    user, db = get_db_user(chat_id)
+    current = user.model
+    markup = InlineKeyboardMarkup(row_width=1)
+    for mid, info in MODEL_INFO.items():
+        check = " ✅" if mid == current else ""
+        markup.add(InlineKeyboardButton(text=f"{info['name']}{check}", callback_data=f"set_model:{mid}"))
+    bot.reply_to(message, "🧠 Выбери модель:", reply_markup=markup)
+    db.close()
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('set_model:'))
+def callback_set_model(call):
+    chat_id = call.message.chat.id
+    model_id = call.data.split(':', 1)[1]
+    if model_id in MODEL_INFO:
+        _save_user_fields(chat_id, {"model": model_id})
+        bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text=f"✅ Модель: {MODEL_INFO[model_id]['name']}")
+    bot.answer_callback_query(call.id)
 
 @bot.message_handler(commands=['settings'])
 def show_settings(message):
-    bot.send_message(message.chat.id, "⚙️ Настройки:", reply_markup=build_settings_keyboard(message.chat.id))
-
+    chat_id = message.chat.id
+    bot.reply_to(message, "⚙️ Настройки:", reply_markup=build_settings_keyboard(chat_id))
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('settings:'))
 def callback_settings(call):
     chat_id = call.message.chat.id
     action = call.data.split(':', 1)[1]
-
     user, db = get_db_user(chat_id)
 
-    if action == "history":
+    if action == "model":
+        current = user.model
+        markup = InlineKeyboardMarkup(row_width=1)
+        for mid, info in MODEL_INFO.items():
+            check = " ✅" if mid == current else ""
+            markup.add(InlineKeyboardButton(text=f"{info['name']}{check}", callback_data=f"set_model:{mid}"))
+        markup.add(InlineKeyboardButton("⬅️ Назад", callback_data="settings:back"))
+        bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="🧠 Модель:", reply_markup=markup)
+    elif action == "thinking":
+        current = user.thinking
+        markup = InlineKeyboardMarkup(row_width=1)
+        for tid, label in THINKING_LEVELS.items():
+            check = " ✅" if tid == current else ""
+            markup.add(InlineKeyboardButton(text=f"{label}{check}", callback_data=f"set_thinking:{tid}"))
+        markup.add(InlineKeyboardButton("⬅️ Назад", callback_data="settings:back"))
+        bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="⚙️ Режим мышления:", reply_markup=markup)
+    elif action == "history":
         current = user.history_len
         markup = InlineKeyboardMarkup(row_width=1)
         for opt in HISTORY_OPTIONS:
@@ -1276,7 +1124,6 @@ def callback_settings(call):
     db.close()
     bot.answer_callback_query(call.id)
 
-
 @bot.callback_query_handler(func=lambda call: call.data.startswith('set_history:'))
 def callback_set_history(call):
     chat_id = call.message.chat.id
@@ -1286,7 +1133,6 @@ def callback_set_history(call):
     bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="⚙️ Настройки:", reply_markup=build_settings_keyboard(chat_id))
     bot.answer_callback_query(call.id, f"Контекст: {val}")
 
-
 @bot.callback_query_handler(func=lambda call: call.data.startswith('set_temperature:'))
 def callback_set_temp(call):
     chat_id = call.message.chat.id
@@ -1295,7 +1141,6 @@ def callback_set_temp(call):
     bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="⚙️ Настройки:", reply_markup=build_settings_keyboard(chat_id))
     bot.answer_callback_query(call.id, f"Температура: {val}")
 
-
 @bot.callback_query_handler(func=lambda call: call.data.startswith('set_tokens:'))
 def callback_set_tokens(call):
     chat_id = call.message.chat.id
@@ -1303,7 +1148,6 @@ def callback_set_tokens(call):
     _save_user_fields(chat_id, {"max_tokens": val})
     bot.edit_message_text(chat_id=chat_id, message_id=call.message.message_id, text="⚙️ Настройки:", reply_markup=build_settings_keyboard(chat_id))
     bot.answer_callback_query(call.id, f"Токенов: {val}")
-
 
 # === ПРОФИЛЬ ===
 @bot.message_handler(commands=['profile'])
@@ -1324,7 +1168,6 @@ def profile_command(message):
     bot.reply_to(message, text, parse_mode="Markdown")
     db.close()
 
-
 # === ДОСТИЖЕНИЯ ===
 @bot.message_handler(commands=['achievements'])
 def achievements_command(message):
@@ -1340,11 +1183,9 @@ def achievements_command(message):
     bot.reply_to(message, "\n".join(lines), reply_markup=get_main_keyboard())
     db.close()
 
-
 @bot.message_handler(func=lambda m: m.text == "🏆 Достижения")
 def achievements_button(message):
     achievements_command(message)
-
 
 # === НЕДЕЛЯ ===
 @bot.message_handler(commands=['week'])
@@ -1398,11 +1239,9 @@ def week_command(message):
     bot.reply_to(message, "\n".join(lines), parse_mode="Markdown", reply_markup=get_main_keyboard())
     db.close()
 
-
 @bot.message_handler(func=lambda m: m.text == "📊 Неделя")
 def week_button(message):
     week_command(message)
-
 
 # === СБРОС СТАТИСТИКИ ===
 def build_reset_menu_keyboard():
@@ -1415,7 +1254,6 @@ def build_reset_menu_keyboard():
     markup.add(InlineKeyboardButton("❌ Отмена", callback_data="rstats:cancel"))
     return markup
 
-
 def build_reset_confirm_keyboard(action):
     markup = InlineKeyboardMarkup(row_width=2)
     markup.add(
@@ -1424,18 +1262,15 @@ def build_reset_confirm_keyboard(action):
     )
     return markup
 
-
 @bot.message_handler(commands=['reset_stats'])
 def reset_stats_command(message):
     if not _require_db_message(message):
         return
     bot.send_message(message.chat.id, "🗑 Что сбросить?", reply_markup=build_reset_menu_keyboard())
 
-
 @bot.message_handler(func=lambda m: m.text == "🗑 Сброс статистики")
 def reset_stats_button(message):
     reset_stats_command(message)
-
 
 @bot.callback_query_handler(func=lambda call: call.data == 'rstats:menu')
 def cb_rstats_menu(call):
@@ -1445,7 +1280,6 @@ def cb_rstats_menu(call):
         pass
     bot.answer_callback_query(call.id)
 
-
 @bot.callback_query_handler(func=lambda call: call.data == 'rstats:cancel')
 def cb_rstats_cancel(call):
     try:
@@ -1453,7 +1287,6 @@ def cb_rstats_cancel(call):
     except Exception:
         pass
     bot.answer_callback_query(call.id, "Отменено")
-
 
 @bot.callback_query_handler(func=lambda call: call.data in ('rstats:money', 'rstats:xp', 'rstats:ach', 'rstats:tasks', 'rstats:all'))
 def cb_rstats_confirm(call):
@@ -1470,7 +1303,6 @@ def cb_rstats_confirm(call):
     except Exception:
         pass
     bot.answer_callback_query(call.id)
-
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('rstats:do:'))
 def cb_rstats_do(call):
@@ -1520,7 +1352,6 @@ def cb_rstats_do(call):
         pass
     bot.answer_callback_query(call.id, "Готово")
 
-
 # === ЗАДАЧИ ===
 def format_task_line(task, idx=None):
     emoji = {"one_time": "🎯", "daily": "🔁", "weekly": "📅"}.get(task.task_type, "📌")
@@ -1544,7 +1375,6 @@ def format_task_line(task, idx=None):
         line += f"\n    💬 {comment}"
     return line
 
-
 def build_tasks_keyboard(tasks):
     markup = InlineKeyboardMarkup(row_width=2)
     for task in tasks:
@@ -1554,10 +1384,8 @@ def build_tasks_keyboard(tasks):
         )
     return markup
 
-
 def get_active_tasks(user_db_id, db):
     return db.query(Task).filter(Task.user_id == user_db_id, Task.is_active == True).order_by(Task.id).all()
-
 
 @bot.message_handler(commands=['tasks'])
 def tasks_command(message):
@@ -1583,11 +1411,9 @@ def tasks_command(message):
     bot.reply_to(message, "\n".join(lines), parse_mode="Markdown", reply_markup=build_tasks_keyboard(tasks))
     db.close()
 
-
 @bot.message_handler(func=lambda m: m.text == "📋 Задачи")
 def tasks_button(message):
     tasks_command(message)
-
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('task_done:'))
 def callback_task_done(call):
@@ -1660,7 +1486,6 @@ def callback_task_done(call):
     db.close()
     load_tasks_cache()
 
-
 @bot.callback_query_handler(func=lambda call: call.data.startswith('task_del:'))
 def callback_task_del(call):
     if not _require_db_callback(call):
@@ -1693,7 +1518,6 @@ def callback_task_del(call):
     db.close()
     load_tasks_cache()
 
-
 # === КОМАНДЫ ===
 @bot.message_handler(commands=['start', 'reset'])
 def send_welcome(message):
@@ -1716,7 +1540,6 @@ def send_welcome(message):
         "Полный список команд — `/help`"
     )
     bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=get_main_keyboard())
-
 
 @bot.message_handler(commands=['help'])
 def help_command(message):
@@ -1756,7 +1579,6 @@ def help_command(message):
     )
     bot.reply_to(message, help_text, parse_mode="Markdown", reply_markup=get_main_keyboard())
 
-
 @bot.message_handler(commands=['stats'])
 def stats_command(message):
     chat_id = message.chat.id
@@ -1776,52 +1598,42 @@ def stats_command(message):
                  reply_markup=get_main_keyboard(), parse_mode="Markdown")
     db.close()
 
-
 @bot.message_handler(func=lambda m: m.text == "👤 Профиль")
 def profile_button(message):
     profile_command(message)
-
 
 @bot.message_handler(func=lambda m: m.text == "🧠 Модели")
 def models_button(message):
     show_models(message)
 
-
 @bot.message_handler(func=lambda m: m.text == "⚙️ Настройки")
 def settings_button(message):
     show_settings(message)
-
 
 @bot.message_handler(func=lambda m: m.text == "🎨 Нарисовать")
 def image_button(message):
     bot.reply_to(message, "🎨 Напиши: `/image кот в космосе`", parse_mode="Markdown")
 
-
 @bot.message_handler(func=lambda m: m.text == "🎨 Модель картинок")
 def hf_models_button(message):
     show_hf_models(message)
 
-
 @bot.message_handler(func=lambda m: m.text == "📐 Формат")
 def format_button(message):
     show_formats(message)
-
 
 @bot.message_handler(func=lambda m: m.text == "🔄 Сбросить историю")
 def reset_button(message):
     clear_history(message.chat.id)
     bot.reply_to(message, "✅ История очищена", reply_markup=get_main_keyboard())
 
-
 @bot.message_handler(func=lambda m: m.text == "ℹ️ Помощь")
 def help_button(message):
     help_command(message)
 
-
 @bot.message_handler(func=lambda m: m.text == "📊 Статус")
 def status_button(message):
     stats_command(message)
-
 
 # === ГЕНЕРАЦИЯ КАРТИНОК ===
 @bot.message_handler(commands=['image'])
@@ -1839,7 +1651,7 @@ def generate_image(message):
 
     bot.send_message(chat_id, f"🎨 Генерирую ({info['name']})...")
     english_prompt = translate_to_english(prompt)
-    print(f"🎨 Промпт: {english_prompt}", flush=True)
+    logger.info(f"🎨 Промпт: {english_prompt}")
 
     image_bytes = generate_pollinations(
         english_prompt, fmt['width'], fmt['height'],
@@ -1854,9 +1666,8 @@ def generate_image(message):
         buff = BytesIO(image_bytes)
         bot.send_photo(chat_id, buff, reply_to_message_id=message.message_id)
     except Exception as e:
-        print(f"❌ Отправка: {e}", flush=True)
+        logger.error(f"❌ Отправка: {e}", exc_info=True)
         bot.reply_to(message, "❌ Картинка сгенерирована, но не отправилась.", reply_markup=get_main_keyboard())
-
 
 # === ОБРАБОТКА ТЕКСТА ===
 @bot.message_handler(content_types=['text'])
@@ -1866,6 +1677,14 @@ def reply_text(message):
         return
 
     chat_id = message.chat.id
+    
+    # Rate limiting
+    if not check_rate_limit(chat_id):
+        bot.reply_to(message, "⏳ Слишком много сообщений. Подожди немного.")
+        return
+
+    user_text = sanitize_input(user_text)
+    
     update_history(chat_id, "user", user_text)
     bot.send_chat_action(chat_id, 'typing')
 
@@ -1879,7 +1698,7 @@ def reply_text(message):
     for attempt in range(3):
         try:
             raw_reply = call_gemini(messages, user.model, user.temperature, user.max_tokens)
-            print(f"🤖 TXT RAW: {raw_reply[:600]}", flush=True)
+            logger.info(f"🤖 TXT RAW: {raw_reply[:600]}")
 
             parsed = parse_gemini_json(raw_reply)
             if parsed is None:
@@ -1889,9 +1708,9 @@ def reply_text(message):
 
             query = parsed.get("query")
             if query and isinstance(query, dict):
-                print(f"🔍 {query}", flush=True)
+                logger.info(f"🔍 {query}")
                 query_result = execute_query(user, db, query)
-                print(f"📊 {str(query_result)[:300]}", flush=True)
+                logger.info(f"📊 {str(query_result)[:300]}")
 
                 second_messages = messages + [
                     {"role": "assistant", "content": raw_reply},
@@ -1901,7 +1720,7 @@ def reply_text(message):
                     )}
                 ]
                 raw_reply = call_gemini(second_messages, user.model, user.temperature, user.max_tokens)
-                print(f"🤖 TXT RAW2: {raw_reply[:600]}", flush=True)
+                logger.info(f"🤖 TXT RAW2: {raw_reply[:600]}")
                 parsed = parse_gemini_json(raw_reply)
                 if parsed is None:
                     send_long_message(chat_id, raw_reply, message.message_id)
@@ -1917,18 +1736,23 @@ def reply_text(message):
             break
 
         except Exception as e:
-            print(f"Ошибка TXT ({attempt + 1}): {e}", flush=True)
+            logger.error(f"Ошибка TXT ({attempt + 1}): {e}", exc_info=True)
             if attempt == 2:
                 bot.reply_to(message, "❌ Ошибка", reply_markup=get_main_keyboard())
             else:
                 time.sleep(2 * (attempt + 1))
     db.close()
 
-
 # === ОБРАБОТКА ФОТО ===
 @bot.message_handler(content_types=['photo'])
 def reply_photo(message):
     chat_id = message.chat.id
+    
+    # Rate limiting
+    if not check_rate_limit(chat_id):
+        bot.reply_to(message, "⏳ Слишком много сообщений. Подожди немного.")
+        return
+
     bot.send_chat_action(chat_id, 'typing')
 
     user, db = get_db_user(chat_id)
@@ -1938,6 +1762,13 @@ def reply_photo(message):
         try:
             file_id = message.photo[-1].file_id
             file_info = bot.get_file(file_id)
+            
+            # Проверка размера файла
+            if file_info.file_size and file_info.file_size > MAX_FILE_SIZE:
+                bot.reply_to(message, "❌ Файл слишком большой (макс 10 MB)")
+                db.close()
+                return
+            
             downloaded_file = bot.download_file(file_info.file_path)
             image = Image.open(BytesIO(downloaded_file))
             buff = BytesIO()
@@ -1945,7 +1776,7 @@ def reply_photo(message):
             base64_image = base64.b64encode(buff.getvalue()).decode('utf-8')
 
             system_prompt = build_system_prompt(user, db)
-            caption = message.caption or "Опиши фото. Если это чек или скрин — извлеки сумму и категорию."
+            caption = sanitize_input(message.caption or "Опиши фото. Если это чек или скрин — извлеки сумму и категорию.")
 
             messages = [
                 {"role": "system", "content": system_prompt},
@@ -1956,7 +1787,7 @@ def reply_photo(message):
             ]
 
             raw_reply = call_gemini(messages, user.model, user.temperature, user.max_tokens)
-            print(f"🤖 PHOTO RAW: {raw_reply[:600]}", flush=True)
+            logger.info(f"🤖 PHOTO RAW: {raw_reply[:600]}")
 
             parsed = parse_gemini_json(raw_reply)
             if parsed is None:
@@ -1974,18 +1805,23 @@ def reply_photo(message):
             break
 
         except Exception as e:
-            print(f"Ошибка PHOTO ({attempt + 1}): {e}", flush=True)
+            logger.error(f"Ошибка PHOTO ({attempt + 1}): {e}", exc_info=True)
             if attempt == 2:
                 bot.reply_to(message, "❌ Ошибка", reply_markup=get_main_keyboard())
             else:
                 time.sleep(2 * (attempt + 1))
     db.close()
 
-
 # === ОБРАБОТКА ГОЛОСОВЫХ ===
 @bot.message_handler(content_types=['voice'])
 def reply_voice(message):
     chat_id = message.chat.id
+    
+    # Rate limiting
+    if not check_rate_limit(chat_id):
+        bot.reply_to(message, "⏳ Слишком много сообщений. Подожди немного.")
+        return
+
     bot.send_chat_action(chat_id, 'typing')
 
     user, db = get_db_user(chat_id)
@@ -1993,6 +1829,13 @@ def reply_voice(message):
 
     try:
         file_info = bot.get_file(message.voice.file_id)
+        
+        # Проверка размера файла
+        if file_info.file_size and file_info.file_size > MAX_FILE_SIZE:
+            bot.reply_to(message, "❌ Файл слишком большой (макс 10 MB)")
+            db.close()
+            return
+        
         downloaded_file = bot.download_file(file_info.file_path)
         audio = AudioSegment.from_file(BytesIO(downloaded_file), format="ogg")
         wav_buffer = BytesIO()
@@ -2010,7 +1853,7 @@ def reply_voice(message):
         ]
 
         raw_reply = call_gemini(messages, user.model, user.temperature, user.max_tokens)
-        print(f"🤖 VOICE RAW: {raw_reply[:600]}", flush=True)
+        logger.info(f"🤖 VOICE RAW: {raw_reply[:600]}")
 
         parsed = parse_gemini_json(raw_reply)
         if parsed is None:
@@ -2028,11 +1871,10 @@ def reply_voice(message):
             load_tasks_cache()
 
     except Exception as e:
-        print(f"Ошибка VOICE: {e}", flush=True)
+        logger.error(f"Ошибка VOICE: {e}", exc_info=True)
         bot.reply_to(message, "❌ Ошибка", reply_markup=get_main_keyboard())
     finally:
         db.close()
-
 
 # === УТРЕННИЙ ОТЧЁТ ===
 def send_morning_reports():
@@ -2088,16 +1930,15 @@ def send_morning_reports():
                     bot.send_message(user.telegram_id, text, parse_mode="Markdown")
                     user.last_report_date = today_str
                 except Exception as e:
-                    print(f"Отчёт не ушёл {user.telegram_id}: {e}", flush=True)
+                    logger.error(f"Отчёт не ушёл {user.telegram_id}: {e}", exc_info=True)
             except Exception as e:
-                print(f"Ошибка отчёта {user.id}: {e}", flush=True)
+                logger.error(f"Ошибка отчёта {user.id}: {e}", exc_info=True)
 
         db.commit()
     except Exception as e:
-        print(f"Ошибка утренних отчётов: {e}", flush=True)
+        logger.error(f"Ошибка утренних отчётов: {e}", exc_info=True)
     finally:
         db.close()
-
 
 # === Веб-сервер ===
 if os.environ.get("PORT"):
@@ -2113,7 +1954,6 @@ if os.environ.get("PORT"):
 
     threading.Thread(target=run_web, daemon=True).start()
 
-
 # === ЗАПУСК ===
 if __name__ == "__main__":
     load_tasks_cache()
@@ -2121,5 +1961,5 @@ if __name__ == "__main__":
     scheduler.add_job(load_tasks_cache, 'cron', hour=0, minute=1)
     scheduler.add_job(send_morning_reports, 'cron', hour=9, minute=0)
     scheduler.start()
-    print("✅ Бот запущен!", flush=True)
+    logger.info("✅ Бот запущен!")
     bot.infinity_polling()
